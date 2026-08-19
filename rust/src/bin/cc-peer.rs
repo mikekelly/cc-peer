@@ -9,6 +9,7 @@
 //!   cc-peer tail <name> [-n N]
 
 use cc_peer::daemon;
+use cc_peer::protocol as pr;
 use serde_json::{json, Value};
 use std::os::unix::process::CommandExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -305,13 +306,53 @@ async fn main() {
             let as_agent = getopt(&mut args, "--as").unwrap_or_default();
             let auth = getflag(&mut args, "--auth");
             let wrap = getflag(&mut args, "--wrap");
+            let wait_resp = getflag(&mut args, "--wait-for-response");
+            let pretty = getflag(&mut args, "--pretty");
+            let raw = getflag(&mut args, "--raw");
+            let timeout: f64 = getopt(&mut args, "--timeout").and_then(|s| s.parse().ok()).unwrap_or(30.0);
             let priority = getopt(&mut args, "--priority").unwrap_or_else(|| "next".into());
             let to = args.first().cloned().unwrap_or_default();
             let text = args.get(1).cloned().unwrap_or_default();
+
+            // snapshot our own inbox position BEFORE sending, so a fast reply isn't missed
+            let inbox = daemon::agents_dir().join(&as_agent).join("inbox.jsonl");
+            let baseline = if wait_resp {
+                read_events(&inbox).iter().filter(|e| matches_kind(e, "message")).count()
+            } else {
+                0
+            };
+
             ensure_daemon().await;
             let r = request(json!({"cmd": "send", "as": as_agent, "to": to, "text": text,
                                    "priority": priority, "auth": auth, "wrap": wrap})).await.unwrap_or(json!({}));
-            println!("{r:#}");
+            if !wait_resp {
+                println!("{r:#}");
+                return;
+            }
+            if r.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                println!("{r:#}"); // send failed — surface the error, don't wait
+                std::process::exit(1);
+            }
+            // block for the next message FROM the peer we messaged (receipts are kind=control,
+            // so they're skipped). A reply isn't guaranteed — hence the timeout.
+            let expect_from = pr::uds_addr(r.get("to").and_then(|v| v.as_str()).unwrap_or(""));
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs_f64(if timeout <= 0.0 { 1e9 } else { timeout });
+            loop {
+                let reply = read_events(&inbox)
+                    .into_iter()
+                    .filter(|e| matches_kind(e, "message"))
+                    .skip(baseline)
+                    .find(|e| e.get("from").and_then(|v| v.as_str()) == Some(expect_from.as_str()));
+                if let Some(ev) = reply {
+                    emit_events(&prepare(vec![ev], raw), pretty);
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    std::process::exit(1); // no response within timeout
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
         }
         "receipt" => {
             // consumer-driven: emit a status receipt for a received message

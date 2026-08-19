@@ -22,6 +22,7 @@ $BIN list                                # agents + peers (peers show cwd, which
 $BIN send --as alpha secure "hi"         # send as an agent (name / pid / socket path / uds: addr)
 $BIN send --as alpha secure "hi" --auth  # authenticate with the target's peerToken
 $BIN send --as alpha mike-02 "hi" --wrap # render as <cross-session-message>
+$BIN send --as alpha bob "q?" --wait-for-response --timeout 30   # block for a reply (see below)
 $BIN tail alpha                          # human view of what alpha received
 # agent-facing receive (JSONL on stdout; reads the inbox file directly):
 $BIN recv alpha                          # last N messages
@@ -75,6 +76,23 @@ msg=$(cc-peer recv me --wait --timeout 60)      # blocks for the reply, one JSON
 id=$(jq -r .msg_id <<<"$msg")
 cc-peer recv me --after "$id" --wait            # wait for the next one
 ```
+
+### Synchronous request/reply
+
+`send --wait-for-response` folds the send + wait into one call: it sends, then
+blocks for the **next message from the peer you messaged**, and prints that reply
+(same JSONL/unwrap rules as `recv`). Exit `0` with the reply, or `1` on timeout.
+
+```bash
+reply=$(cc-peer send --as me bob "what's the status of PR 42?" --wait-for-response --timeout 30)
+jq -r .content <<<"$reply"      # "PR 42 is approved and merged"
+```
+
+Caveats (by design): a reply is a fresh message, not a correlated response — so
+this waits for the *next* message from that peer, not a specific one. Interim
+`held` receipts are `kind=control` and are skipped. A reply is never guaranteed;
+that's what `--timeout` is for. The inbox position is snapshotted *before* sending,
+so a fast reply is never missed.
 
 ## Mechanism, not policy
 
