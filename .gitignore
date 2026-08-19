@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 .venv/
 *.egg-info/
+/rust/target/
+rust/target/
