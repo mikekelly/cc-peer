@@ -46,6 +46,9 @@ $BIN down                                # stop daemon + all agents
   SIGTERM cleanup). **Pure transport: it never acks, holds, or denies on its own.**
 - `src/daemon.rs` — supervisor + control socket; spawns/kills workers, sends on an
   agent's behalf, sweeps its own orphaned registry entries + dead agent dirs on start.
+  Singleton via a `flock`'d `~/.cc-peer/daemon.lock` (auto-released on death — no
+  stale locks), and logs to `~/.cc-peer/daemon.log`. The CLI auto-starts it,
+  detached (`setsid` + null stdin), on the first command that needs it.
 - `src/bin/cc-peer.rs` — stateless CLI (auto-starts the daemon; internal
   `daemon` subcommand runs the serve loop).
 

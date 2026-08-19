@@ -321,8 +321,35 @@ async fn dispatch(req: &Value) -> (Value, bool) {
     }
 }
 
+/// Acquire the singleton daemon lock via `flock` (released automatically when this
+/// process dies — no stale-lock problem). Returns the held file, whose fd must be
+/// kept open for the daemon's lifetime; `None` means another daemon owns the lock.
+fn acquire_lock() -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let path = cc_peer_home().join("daemon.lock");
+    let file = std::fs::OpenOptions::new().create(true).write(true).open(&path).ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return None; // EWOULDBLOCK — someone else holds the exclusive lock
+    }
+    use std::io::Write;
+    let mut f = &file;
+    let _ = f.set_len(0);
+    let _ = writeln!(f, "{}", json!({"pid": std::process::id(), "startedAt": p::now_ms()}));
+    Some(file)
+}
+
 pub async fn run() -> std::io::Result<()> {
     let home = cc_peer_home();
+    tokio::fs::create_dir_all(&home).await.ok();
+    // singleton guard: only one daemon per CC_PEER_HOME. Held for our whole lifetime.
+    let _lock = match acquire_lock() {
+        Some(f) => f,
+        None => {
+            eprintln!("[cc-peer-daemon] another daemon already holds the lock; exiting");
+            return Ok(());
+        }
+    };
     tokio::fs::create_dir_all(&agents_dir()).await.ok();
     let swept = sweep_orphans();
     if swept > 0 {
@@ -337,7 +364,6 @@ pub async fn run() -> std::io::Result<()> {
     let listener = UnixListener::bind(&sock)?;
     p::set_mode(&sock, 0o600)?;
     eprintln!("[cc-peer-daemon] pid={} listening {}", std::process::id(), sock.to_string_lossy());
-    let _ = home;
 
     loop {
         let (mut conn, _) = match listener.accept().await {
@@ -380,5 +406,6 @@ pub async fn run() -> std::io::Result<()> {
         }
     }
     let _ = tokio::fs::remove_file(&sock).await;
+    let _ = std::fs::remove_file(home.join("daemon.lock")); // flock also frees as _lock drops
     Ok(())
 }

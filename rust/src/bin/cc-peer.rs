@@ -42,9 +42,23 @@ async fn ensure_daemon() {
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon");
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    cmd.stdin(std::process::Stdio::null());
+    // capture the detached daemon's output in a logfile (not /dev/null) so it's debuggable
+    let home = daemon::cc_peer_home();
+    let _ = std::fs::create_dir_all(&home);
+    match std::fs::OpenOptions::new().create(true).append(true).open(home.join("daemon.log")) {
+        Ok(f) => match f.try_clone() {
+            Ok(f2) => {
+                cmd.stdout(std::process::Stdio::from(f)).stderr(std::process::Stdio::from(f2));
+            }
+            Err(_) => {
+                cmd.stdout(std::process::Stdio::from(f)).stderr(std::process::Stdio::null());
+            }
+        },
+        Err(_) => {
+            cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        }
+    }
     // detach into its own session so it outlives this CLI process
     unsafe {
         cmd.pre_exec(|| {
