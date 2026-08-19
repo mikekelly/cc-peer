@@ -321,11 +321,7 @@ fn cmd_shutdown() -> Value {
 async fn dispatch(req: &Value) -> (Value, bool) {
     match req.get("cmd").and_then(|v| v.as_str()) {
         Some("add") => (cmd_add(req).await, false),
-        // idle auto-exit: if removing the last agent empties us, stop the daemon too
-        Some("rm") => {
-            let r = cmd_rm(req).await;
-            (r, agent_count() == 0)
-        }
+        Some("rm") => (cmd_rm(req).await, false),
         Some("list") => (cmd_list(), false),
         Some("send") => (cmd_send(req).await, false),
         Some("receipt") => (cmd_receipt(req).await, false),
@@ -380,8 +376,30 @@ pub async fn run() -> std::io::Result<()> {
     p::set_mode(&sock, 0o600)?;
     eprintln!("[cc-peer-daemon] pid={} listening {}", std::process::id(), sock.to_string_lossy());
 
+    // idle auto-exit: when no agents remain, wait up to CC_PEER_IDLE_SECS (default
+    // 300; 0 disables) for a command; if none arrives and we're still empty, exit.
+    let idle_secs: u64 = std::env::var("CC_PEER_IDLE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let idle = std::time::Duration::from_secs(idle_secs.max(1));
+
     loop {
-        let (mut conn, _) = match listener.accept().await {
+        let accepted = if idle_secs > 0 && agent_count() == 0 {
+            match tokio::time::timeout(idle, listener.accept()).await {
+                Ok(a) => a,
+                Err(_) => {
+                    if agent_count() == 0 {
+                        eprintln!("[cc-peer-daemon] idle {idle_secs}s with no agents; exiting");
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            listener.accept().await
+        };
+        let (mut conn, _) = match accepted {
             Ok(c) => c,
             Err(_) => continue,
         };
