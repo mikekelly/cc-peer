@@ -6,4 +6,5 @@
 //! discovered via `~/.claude/sessions/*.json`, authenticated with a per-inbox
 //! `peerToken` published in a `0600` key file.
 
+pub mod daemon;
 pub mod protocol;

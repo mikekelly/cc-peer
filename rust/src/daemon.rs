@@ -1,0 +1,357 @@
+//! cc-peer daemon: supervises agent workers and exposes a control socket.
+//!
+//! Control plane only — messages flow directly over the cc-socks bus via the
+//! workers. The daemon spawns/kills one worker process per agent, sends on an
+//! agent's behalf (so receipts route back to that worker), and on startup sweeps
+//! its own orphaned registry entries (dead PID + `version=="cc-peer"`).
+
+use crate::protocol as p;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Stdio;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+
+pub fn cc_peer_home() -> PathBuf {
+    std::env::var_os("CC_PEER_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| p::home().join(".cc-peer"))
+}
+pub fn control_sock() -> PathBuf {
+    cc_peer_home().join("control.sock")
+}
+pub fn agents_dir() -> PathBuf {
+    cc_peer_home().join("agents")
+}
+fn agent_state_dir(name: &str) -> PathBuf {
+    agents_dir().join(name)
+}
+fn worker_bin() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("cc-peer-worker")))
+        .unwrap_or_else(|| PathBuf::from("cc-peer-worker"))
+}
+
+pub async fn is_running() -> bool {
+    UnixStream::connect(control_sock()).await.is_ok()
+}
+
+fn read_meta(name: &str) -> Option<Value> {
+    let txt = std::fs::read_to_string(agent_state_dir(name).join("meta.json")).ok()?;
+    serde_json::from_str(&txt).ok()
+}
+
+fn meta_pid(m: &Value) -> i32 {
+    m.get("pid").and_then(|v| v.as_i64()).unwrap_or(-1) as i32
+}
+
+/// Remove agent state dirs whose worker PID is dead (ghosts from a previous run).
+fn sweep_dead_agents() -> usize {
+    let mut removed = 0;
+    if let Ok(rd) = std::fs::read_dir(agents_dir()) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            match read_meta(&name) {
+                Some(m) if p::pid_alive(meta_pid(&m)) => {}
+                _ => {
+                    let _ = std::fs::remove_dir_all(e.path());
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Remove our own orphaned registry entries: `<pid>.json` with `version=="cc-peer"`
+/// whose PID is dead, plus any matching `<pid>.*.key`. Never touches real sessions.
+fn sweep_orphans() -> usize {
+    let dir = p::sessions_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else { return 0 };
+    let mut removed = 0;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(txt) = std::fs::read_to_string(&path) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+        let ours = v.get("version").and_then(|x| x.as_str()) == Some("cc-peer");
+        let pid = v.get("pid").and_then(|x| x.as_i64()).unwrap_or(-1) as i32;
+        if ours && pid > 0 && !p::pid_alive(pid) {
+            let _ = std::fs::remove_file(&path);
+            removed += 1;
+            // matching key files share the "<pid>." filename prefix
+            if let Ok(rd2) = std::fs::read_dir(&dir) {
+                for e2 in rd2.flatten() {
+                    let n = e2.file_name();
+                    let n = n.to_string_lossy();
+                    if n.starts_with(&format!("{pid}.")) && n.ends_with(".key") {
+                        let _ = std::fs::remove_file(e2.path());
+                    }
+                }
+            }
+        }
+    }
+    removed
+}
+
+// ---- command handlers ----
+
+async fn cmd_add(req: &Value) -> Value {
+    let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if name.is_empty() {
+        return json!({"ok": false, "error": "missing name"});
+    }
+    if let Some(m) = read_meta(name) {
+        if p::pid_alive(meta_pid(&m)) {
+            return json!({"ok": false, "error": format!("agent {name:?} already running")});
+        }
+    }
+    let state = agent_state_dir(name);
+    let _ = tokio::fs::create_dir_all(&state).await;
+    // clear any stale meta so we don't read a previous run's dead pid
+    let _ = tokio::fs::remove_file(state.join("meta.json")).await;
+    let mut cmd = tokio::process::Command::new(worker_bin());
+    cmd.arg("--name").arg(name).arg("--state").arg(&state);
+    if req.get("require_auth").and_then(|v| v.as_bool()).unwrap_or(false) {
+        cmd.arg("--require-auth");
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Err(e) = cmd.spawn() {
+        return json!({"ok": false, "error": format!("spawn failed: {e}")});
+    }
+    // wait for the freshly-spawned worker to publish meta with a *live* pid
+    for _ in 0..60 {
+        if let Some(m) = read_meta(name) {
+            if p::pid_alive(meta_pid(&m)) {
+                return json!({"ok": true, "agent": {
+                    "name": name,
+                    "pid": m.get("pid"),
+                    "sock": m.get("sock"),
+                    "require_auth": m.get("require_auth"),
+                }});
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    json!({"ok": false, "error": "worker did not come up"})
+}
+
+async fn cmd_rm(req: &Value) -> Value {
+    let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(m) = read_meta(name) else {
+        return json!({"ok": false, "error": format!("no agent {name:?}")});
+    };
+    let pid = meta_pid(&m);
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    for _ in 0..40 {
+        if !p::pid_alive(pid) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let _ = std::fs::remove_dir_all(agent_state_dir(name));
+    json!({"ok": true})
+}
+
+fn cmd_list() -> Value {
+    let mut agents = serde_json::Map::new();
+    let mut my_socks = std::collections::HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(agents_dir()) {
+        let mut names: Vec<String> =
+            rd.flatten().filter_map(|e| e.file_name().to_str().map(String::from)).collect();
+        names.sort();
+        for name in names {
+            if let Some(m) = read_meta(&name) {
+                if let Some(s) = m.get("sock").and_then(|v| v.as_str()) {
+                    my_socks.insert(s.to_string());
+                }
+                let alive = p::pid_alive(meta_pid(&m));
+                let mut m = m.clone();
+                if let Some(obj) = m.as_object_mut() {
+                    obj.remove("peerToken");
+                    obj.remove("childToken");
+                    obj.insert("alive".into(), json!(alive));
+                }
+                agents.insert(name, m);
+            }
+        }
+    }
+    let peers: Vec<Value> = p::read_registry()
+        .into_iter()
+        .filter(|pe| !my_socks.contains(&pe.reg.messaging_socket_path))
+        .map(|pe| {
+            json!({
+                "name": pe.reg.name,
+                "pid": pe.reg.pid,
+                "kind": pe.reg.kind,
+                "status": pe.reg.status,
+                "cwd": pe.reg.cwd,          // surfaced here, unlike ListAgents
+                "alive": pe.alive,
+                "sock": pe.reg.messaging_socket_path,
+            })
+        })
+        .collect();
+    json!({"ok": true, "agents": agents, "peers": peers})
+}
+
+fn resolve_target(to: &str) -> Option<String> {
+    if to.starts_with('/') && to.ends_with(".sock") {
+        return Some(to.to_string());
+    }
+    if to.chars().all(|c| c.is_ascii_digit()) && !to.is_empty() {
+        return Some(p::socket_path_for(to.parse().ok()?).to_string_lossy().into_owned());
+    }
+    if let Some(m) = read_meta(to) {
+        return m.get("sock").and_then(|v| v.as_str()).map(String::from);
+    }
+    for pe in p::read_registry() {
+        if pe.reg.name == to && pe.alive {
+            return Some(pe.reg.messaging_socket_path);
+        }
+    }
+    None
+}
+
+async fn cmd_send(req: &Value) -> Value {
+    let as_name = req.get("as").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(m) = read_meta(as_name) else {
+        return json!({"ok": false, "error": format!("no agent {as_name:?} to send as")});
+    };
+    let to = req.get("to").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(target) = resolve_target(to) else {
+        return json!({"ok": false, "error": format!("cannot resolve target {to:?}")});
+    };
+    let my_sock = m.get("sock").and_then(|v| v.as_str()).unwrap_or("");
+    let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let priority = req.get("priority").and_then(|v| v.as_str()).unwrap_or("next");
+    let wrap = req.get("wrap").and_then(|v| v.as_bool()).unwrap_or(false);
+    let env = p::user_envelope(
+        text,
+        &p::uds_addr(my_sock),
+        priority,
+        if wrap { Some(as_name) } else { None },
+        if wrap { Some("default") } else { None },
+    );
+    let token = if req.get("auth").and_then(|v| v.as_bool()).unwrap_or(false) {
+        p::read_peer_token(&target)
+    } else {
+        None
+    };
+    let msg_id = env.get("msg_id").cloned();
+    match p::send_lines(&target, &[env], token.as_deref()).await {
+        Ok(()) => json!({"ok": true, "msg_id": msg_id, "to": target, "authenticated": token.is_some()}),
+        Err(e) => json!({"ok": false, "error": format!("send failed: {e}")}),
+    }
+}
+
+fn cmd_tail(req: &Value) -> Value {
+    let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let n = req.get("n").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let path = agent_state_dir(name).join("inbox.jsonl");
+    let mut events = Vec::new();
+    if let Ok(txt) = std::fs::read_to_string(&path) {
+        let lines: Vec<&str> = txt.lines().collect();
+        for line in lines.iter().rev().take(n).rev() {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                events.push(v);
+            }
+        }
+    }
+    json!({"ok": true, "events": events})
+}
+
+fn cmd_status() -> Value {
+    let n = std::fs::read_dir(agents_dir())
+        .map(|rd| rd.flatten().filter(|e| read_meta(&e.file_name().to_string_lossy()).is_some()).count())
+        .unwrap_or(0);
+    json!({"ok": true, "pid": std::process::id(), "home": cc_peer_home().to_string_lossy(), "agents": n})
+}
+
+fn cmd_shutdown() -> Value {
+    if let Ok(rd) = std::fs::read_dir(agents_dir()) {
+        for e in rd.flatten() {
+            if let Some(m) = read_meta(&e.file_name().to_string_lossy()) {
+                unsafe { libc::kill(meta_pid(&m), libc::SIGTERM) };
+            }
+        }
+    }
+    json!({"ok": true})
+}
+
+async fn dispatch(req: &Value) -> (Value, bool) {
+    match req.get("cmd").and_then(|v| v.as_str()) {
+        Some("add") => (cmd_add(req).await, false),
+        Some("rm") => (cmd_rm(req).await, false),
+        Some("list") => (cmd_list(), false),
+        Some("send") => (cmd_send(req).await, false),
+        Some("tail") => (cmd_tail(req), false),
+        Some("status") => (cmd_status(), false),
+        Some("shutdown") => (cmd_shutdown(), true),
+        other => (json!({"ok": false, "error": format!("unknown cmd {other:?}")}), false),
+    }
+}
+
+pub async fn run() -> std::io::Result<()> {
+    let home = cc_peer_home();
+    tokio::fs::create_dir_all(&agents_dir()).await.ok();
+    let swept = sweep_orphans();
+    if swept > 0 {
+        eprintln!("[cc-peer-daemon] swept {swept} orphaned registry entr{}", if swept == 1 { "y" } else { "ies" });
+    }
+    let ghosts = sweep_dead_agents();
+    if ghosts > 0 {
+        eprintln!("[cc-peer-daemon] swept {ghosts} dead agent dir(s)");
+    }
+    let sock = control_sock();
+    let _ = tokio::fs::remove_file(&sock).await;
+    let listener = UnixListener::bind(&sock)?;
+    p::set_mode(&sock, 0o600)?;
+    eprintln!("[cc-peer-daemon] pid={} listening {}", std::process::id(), sock.to_string_lossy());
+    let _ = home;
+
+    loop {
+        let (mut conn, _) = match listener.accept().await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        // one request/response per connection
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 65536];
+        let mut stop = false;
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut tmp)).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.contains(&b'\n') {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+        let line = buf.split(|&b| b == b'\n').next().unwrap_or(&[]);
+        let resp = if line.is_empty() {
+            json!({"ok": false, "error": "empty request"})
+        } else {
+            match serde_json::from_slice::<Value>(line) {
+                Ok(req) => {
+                    let (r, s) = dispatch(&req).await;
+                    stop = s;
+                    r
+                }
+                Err(e) => json!({"ok": false, "error": format!("bad json: {e}")}),
+            }
+        };
+        let _ = conn.write_all(format!("{resp}\n").as_bytes()).await;
+        let _ = conn.flush().await;
+        if stop {
+            break;
+        }
+    }
+    let _ = tokio::fs::remove_file(&sock).await;
+    Ok(())
+}
