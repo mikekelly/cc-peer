@@ -213,32 +213,43 @@ pub async fn proc_lstart(pid: u32) -> Option<String> {
 
 // ----- registry (~/.claude/sessions/<pid>.json) -----
 
+// Only `pid` and `messagingSocketPath` are truly required to address a peer.
+// Everything else is tolerant (`#[serde(default)]`) because real sessions omit
+// fields until they're set (e.g. `status`/`updatedAt` before the first status
+// change, or `nameSource`) — and we must not drop a discoverable session over a
+// missing optional field.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Registration {
     pub pid: u32,
-    #[serde(rename = "sessionId")]
-    pub session_id: String,
-    pub cwd: String,
-    #[serde(rename = "startedAt")]
-    pub started_at: u64,
-    #[serde(rename = "procStart", skip_serializing_if = "Option::is_none")]
-    pub proc_start: Option<String>,
-    pub version: String,
-    #[serde(rename = "peerProtocol")]
-    pub peer_protocol: u32,
-    pub kind: String,
-    pub entrypoint: String,
     #[serde(rename = "messagingSocketPath")]
     pub messaging_socket_path: String,
+    #[serde(rename = "sessionId", default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(rename = "startedAt", default)]
+    pub started_at: u64,
+    #[serde(rename = "procStart", default, skip_serializing_if = "Option::is_none")]
+    pub proc_start: Option<String>,
+    #[serde(default)]
+    pub version: String,
+    #[serde(rename = "peerProtocol", default)]
+    pub peer_protocol: u32,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub entrypoint: String,
+    #[serde(default)]
     pub name: String,
-    #[serde(rename = "nameSource")]
+    #[serde(rename = "nameSource", default)]
     pub name_source: String,
-    #[serde(rename = "nameSince")]
+    #[serde(rename = "nameSince", default)]
     pub name_since: u64,
+    #[serde(default)]
     pub status: String,
-    #[serde(rename = "updatedAt")]
+    #[serde(rename = "updatedAt", default)]
     pub updated_at: u64,
-    #[serde(rename = "statusUpdatedAt")]
+    #[serde(rename = "statusUpdatedAt", default)]
     pub status_updated_at: u64,
 }
 
