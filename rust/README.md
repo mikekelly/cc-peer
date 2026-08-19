@@ -62,6 +62,10 @@ $BIN down                                # stop daemon + all agents
   exit `0`; on timeout, print nothing and exit `1`
 - `recv <agent> --after <msg_id> --wait` — block for the next message after a cursor
 - `--kind message|control|all` (default `message`), `--pretty` for a human view
+- **Unwrapped by default**: when a message comes from a real Claude session it
+  arrives wrapped in `<cross-session-message …>`. `recv` replaces `content` with the
+  inner text and lifts `from_name` / `from_mode` into fields (`wrapped: true`). Pass
+  `--raw` to keep the original envelope. The on-disk log is always the raw form.
 
 Typical agent loop:
 

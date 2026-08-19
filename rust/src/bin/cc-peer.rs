@@ -129,6 +129,55 @@ fn matches_kind(e: &Value, kind: &str) -> bool {
     kind == "all" || e.get("kind").and_then(|v| v.as_str()) == Some(kind)
 }
 
+/// Pull a `key="value"` attribute out of a `<cross-session-message …>` tag.
+fn tag_attr(attrs: &str, key: &str) -> Option<String> {
+    let pat = format!("{key}=\"");
+    let i = attrs.find(&pat)? + pat.len();
+    let rest = &attrs[i..];
+    let j = rest.find('"')?;
+    Some(rest[..j].to_string())
+}
+
+/// If `content` is a `<cross-session-message …>` wrapper (what a real Claude
+/// session sends), replace it with the inner text and lift `from-name`/`from-mode`
+/// into structured fields. The stored log is untouched — this is display-only.
+fn unwrap_event(e: &mut Value) {
+    const OPEN: &str = "<cross-session-message";
+    const CLOSE: &str = "</cross-session-message>";
+    // parse into owned values first so the immutable borrow of `e` ends before we mutate
+    let parsed = {
+        let Some(c) = e.get("content").and_then(|v| v.as_str()) else { return };
+        let c = c.trim();
+        if !(c.starts_with(OPEN) && c.ends_with(CLOSE)) {
+            return;
+        }
+        let Some(gt) = c.find('>') else { return };
+        let attrs = &c[OPEN.len()..gt];
+        let inner = c[gt + 1..c.len() - CLOSE.len()].trim_matches('\n').to_string();
+        (inner, tag_attr(attrs, "from-name"), tag_attr(attrs, "from-mode"))
+    };
+    let (inner, from_name, from_mode) = parsed;
+    if let Some(obj) = e.as_object_mut() {
+        if let Some(n) = from_name {
+            obj.insert("from_name".into(), json!(n));
+        }
+        if let Some(m) = from_mode {
+            obj.insert("from_mode".into(), json!(m));
+        }
+        obj.insert("content".into(), json!(inner));
+        obj.insert("wrapped".into(), json!(true));
+    }
+}
+
+fn prepare(mut evs: Vec<Value>, raw: bool) -> Vec<Value> {
+    if !raw {
+        for e in &mut evs {
+            unwrap_event(e);
+        }
+    }
+    evs
+}
+
 /// Select the events an agent asked for:
 /// - `--after <msg_id>`: everything after the last event with that id (incremental polling)
 /// - `--wait` (no `--after`): only events appended after `base_len` (i.e. since we started waiting)
@@ -163,10 +212,14 @@ fn select_events(events: &[Value], kind: &str, after: &Option<String>, wait: boo
 fn emit_events(evs: &[Value], pretty: bool) {
     for e in evs {
         if pretty {
+            // prefer the human name lifted from the wrapper, fall back to the addr
+            let who = e.get("from_name").and_then(|v| v.as_str())
+                .or_else(|| e.get("from").and_then(|v| v.as_str()))
+                .unwrap_or("?");
             println!(
                 "[{}] {} msg_id={}\n    {}",
                 e.get("origin").and_then(|v| v.as_str()).unwrap_or("?"),
-                e.get("from").and_then(|v| v.as_str()).unwrap_or("?"),
+                who,
                 e.get("msg_id").and_then(|v| v.as_str()).unwrap_or("?"),
                 e.get("content").map(|c| c.to_string()).unwrap_or_default(),
             );
@@ -181,13 +234,18 @@ fn print_tail(r: &Value) {
         for e in events {
             match e.get("kind").and_then(|v| v.as_str()) {
                 Some("message") => {
+                    let mut ev = e.clone();
+                    unwrap_event(&mut ev); // clean text + from_name for the human view
+                    let who = ev.get("from_name").and_then(|v| v.as_str())
+                        .or_else(|| ev.get("from").and_then(|v| v.as_str()))
+                        .unwrap_or("?");
                     println!(
                         "[{}] {} msg_id={}",
-                        e.get("origin").and_then(|v| v.as_str()).unwrap_or("?"),
-                        e.get("from").and_then(|v| v.as_str()).unwrap_or("?"),
-                        e.get("msg_id").and_then(|v| v.as_str()).unwrap_or("?"),
+                        ev.get("origin").and_then(|v| v.as_str()).unwrap_or("?"),
+                        who,
+                        ev.get("msg_id").and_then(|v| v.as_str()).unwrap_or("?"),
                     );
-                    println!("    {}", e.get("content").map(|c| c.to_string()).unwrap_or_default());
+                    println!("    {}", ev.get("content").map(|c| c.to_string()).unwrap_or_default());
                 }
                 Some("control") => println!(
                     "[control] {} status={} orig_msg_id={}",
@@ -289,6 +347,7 @@ async fn main() {
                 eprintln!("recv: missing <agent>");
                 std::process::exit(2);
             }
+            let raw = getflag(&mut args, "--raw");
             let path = daemon::agents_dir().join(&name).join("inbox.jsonl");
             // for `--wait` with no cursor: only report messages that arrive from now on
             let base_len = if wait && after.is_none() {
@@ -297,7 +356,8 @@ async fn main() {
                 0
             };
             if !wait {
-                emit_events(&select_events(&read_events(&path), &kind, &after, false, all, n, 0), pretty);
+                let evs = select_events(&read_events(&path), &kind, &after, false, all, n, 0);
+                emit_events(&prepare(evs, raw), pretty);
                 return;
             }
             let deadline = std::time::Instant::now()
@@ -305,7 +365,7 @@ async fn main() {
             loop {
                 let evs = select_events(&read_events(&path), &kind, &after, true, all, n, base_len);
                 if !evs.is_empty() {
-                    emit_events(&evs, pretty);
+                    emit_events(&prepare(evs, raw), pretty);
                     return;
                 }
                 if std::time::Instant::now() >= deadline {
