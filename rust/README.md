@@ -22,7 +22,12 @@ $BIN list                                # agents + peers (peers show cwd, which
 $BIN send --as alpha secure "hi"         # send as an agent (name / pid / socket path / uds: addr)
 $BIN send --as alpha secure "hi" --auth  # authenticate with the target's peerToken
 $BIN send --as alpha mike-02 "hi" --wrap # render as <cross-session-message>
-$BIN tail alpha                          # what alpha received (messages + receipts)
+$BIN tail alpha                          # human view of what alpha received
+# agent-facing receive (JSONL on stdout; reads the inbox file directly):
+$BIN recv alpha                          # last N messages
+$BIN recv alpha --all                    # full history
+$BIN recv alpha --wait --timeout 30      # block until the next message arrives
+$BIN recv alpha --after <msg_id> --wait  # block for the next message after a cursor
 # consumer-driven acknowledgement (policy lives in the consumer, not cc-peer):
 $BIN receipt --as bob uds:/tmp/cc-socks/NNN.sock <msg_id> --status held --reason "queued"
 $BIN receipt --as bob uds:/tmp/cc-socks/NNN.sock <msg_id> --status delivered
@@ -42,6 +47,30 @@ $BIN down                                # stop daemon + all agents
   agent's behalf, sweeps its own orphaned registry entries + dead agent dirs on start.
 - `src/bin/cc-peer.rs` — stateless CLI (auto-starts the daemon; internal
   `daemon` subcommand runs the serve loop).
+
+## Receiving (for AI agents)
+
+`recv` is the agent-facing read. It prints **JSONL** (one message object per line:
+`{from, msg_id, content, origin, priority, _ts, ...}`) and reads the append-only
+`inbox.jsonl` **directly**, so a blocking wait never ties up the daemon.
+
+- `recv <agent>` — last `-n` messages (default 20)
+- `recv <agent> --all` — full history (retained for the agent's lifetime)
+- `recv <agent> --after <msg_id>` — everything after a cursor (incremental polling);
+  an unknown cursor yields nothing rather than dumping history
+- `recv <agent> --wait [--timeout S]` — block until a new message arrives, print it,
+  exit `0`; on timeout, print nothing and exit `1`
+- `recv <agent> --after <msg_id> --wait` — block for the next message after a cursor
+- `--kind message|control|all` (default `message`), `--pretty` for a human view
+
+Typical agent loop:
+
+```bash
+cc-peer send --as me bob "question"
+msg=$(cc-peer recv me --wait --timeout 60)      # blocks for the reply, one JSON line
+id=$(jq -r .msg_id <<<"$msg")
+cc-peer recv me --after "$id" --wait            # wait for the next one
+```
 
 ## Mechanism, not policy
 

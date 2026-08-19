@@ -111,6 +111,71 @@ fn print_list(r: &Value) {
     }
 }
 
+// ---- agent-facing receive (reads the inbox file directly; no daemon needed) ----
+
+fn read_events(path: &std::path::Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Ok(txt) = std::fs::read_to_string(path) {
+        for line in txt.lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn matches_kind(e: &Value, kind: &str) -> bool {
+    kind == "all" || e.get("kind").and_then(|v| v.as_str()) == Some(kind)
+}
+
+/// Select the events an agent asked for:
+/// - `--after <msg_id>`: everything after the last event with that id (incremental polling)
+/// - `--wait` (no `--after`): only events appended after `base_len` (i.e. since we started waiting)
+/// - `--all`: the full history
+/// - otherwise: the last `n`
+fn select_events(events: &[Value], kind: &str, after: &Option<String>, wait: bool,
+                 all: bool, n: usize, base_len: usize) -> Vec<Value> {
+    let filt: Vec<&Value> = events.iter().filter(|e| matches_kind(e, kind)).collect();
+    let slice: Vec<&Value> = if let Some(cur) = after {
+        // everything after the last event with this id; if the cursor isn't found,
+        // return nothing (never dump history) so a stale cursor waits cleanly.
+        let mut start = None;
+        for (i, e) in filt.iter().enumerate() {
+            if e.get("msg_id").and_then(|v| v.as_str()) == Some(cur.as_str()) {
+                start = Some(i + 1);
+            }
+        }
+        match start {
+            Some(s) => filt[s.min(filt.len())..].to_vec(),
+            None => Vec::new(),
+        }
+    } else if wait {
+        filt[base_len.min(filt.len())..].to_vec()
+    } else if all {
+        filt.clone()
+    } else {
+        filt[filt.len().saturating_sub(n)..].to_vec()
+    };
+    slice.into_iter().cloned().collect()
+}
+
+fn emit_events(evs: &[Value], pretty: bool) {
+    for e in evs {
+        if pretty {
+            println!(
+                "[{}] {} msg_id={}\n    {}",
+                e.get("origin").and_then(|v| v.as_str()).unwrap_or("?"),
+                e.get("from").and_then(|v| v.as_str()).unwrap_or("?"),
+                e.get("msg_id").and_then(|v| v.as_str()).unwrap_or("?"),
+                e.get("content").map(|c| c.to_string()).unwrap_or_default(),
+            );
+        } else {
+            println!("{e}"); // compact JSON — one object per line
+        }
+    }
+}
+
 fn print_tail(r: &Value) {
     if let Some(events) = r.get("events").and_then(|v| v.as_array()) {
         for e in events {
@@ -208,8 +273,49 @@ async fn main() {
             ensure_daemon().await;
             print_tail(&request(json!({"cmd": "tail", "name": name, "n": n})).await.unwrap_or(json!({})));
         }
+        "recv" => {
+            // agent-facing receive: reads the inbox file directly (no daemon needed),
+            // JSONL by default. `--wait` blocks for the next message; `--after <id>` is
+            // the cursor for incremental polling; `--all` dumps full history.
+            let after = getopt(&mut args, "--after");
+            let all = getflag(&mut args, "--all");
+            let wait = getflag(&mut args, "--wait");
+            let pretty = getflag(&mut args, "--pretty");
+            let kind = getopt(&mut args, "--kind").unwrap_or_else(|| "message".into());
+            let n: usize = getopt(&mut args, "-n").and_then(|s| s.parse().ok()).unwrap_or(20);
+            let timeout: f64 = getopt(&mut args, "--timeout").and_then(|s| s.parse().ok()).unwrap_or(30.0);
+            let name = args.first().cloned().unwrap_or_default();
+            if name.is_empty() {
+                eprintln!("recv: missing <agent>");
+                std::process::exit(2);
+            }
+            let path = daemon::agents_dir().join(&name).join("inbox.jsonl");
+            // for `--wait` with no cursor: only report messages that arrive from now on
+            let base_len = if wait && after.is_none() {
+                read_events(&path).iter().filter(|e| matches_kind(e, &kind)).count()
+            } else {
+                0
+            };
+            if !wait {
+                emit_events(&select_events(&read_events(&path), &kind, &after, false, all, n, 0), pretty);
+                return;
+            }
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs_f64(if timeout <= 0.0 { 1e9 } else { timeout });
+            loop {
+                let evs = select_events(&read_events(&path), &kind, &after, true, all, n, base_len);
+                if !evs.is_empty() {
+                    emit_events(&evs, pretty);
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    std::process::exit(1); // timed out with nothing new
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        }
         _ => {
-            eprintln!("usage: cc-peer <up|down|status|add|rm|list|send|receipt|tail>");
+            eprintln!("usage: cc-peer <up|down|status|add|rm|list|send|receipt|recv|tail>");
             std::process::exit(2);
         }
     }
