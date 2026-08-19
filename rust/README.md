@@ -48,7 +48,9 @@ $BIN down                                # stop daemon + all agents
   agent's behalf, sweeps its own orphaned registry entries + dead agent dirs on start.
   Singleton via a `flock`'d `~/.cc-peer/daemon.lock` (auto-released on death — no
   stale locks), and logs to `~/.cc-peer/daemon.log`. The CLI auto-starts it,
-  detached (`setsid` + null stdin), on the first command that needs it.
+  detached (`setsid` + null stdin), on the first command that needs it, and it
+  **auto-exits when its last agent is removed**. Read-only commands (`list`,
+  `status`, `recv`) read files directly and never spawn a daemon.
 - `src/bin/cc-peer.rs` — stateless CLI (auto-starts the daemon; internal
   `daemon` subcommand runs the serve loop).
 

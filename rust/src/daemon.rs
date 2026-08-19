@@ -156,6 +156,19 @@ async fn cmd_rm(req: &Value) -> Value {
     json!({"ok": true})
 }
 
+/// Count registered agents (agent dirs with a readable meta.json).
+pub fn agent_count() -> usize {
+    std::fs::read_dir(agents_dir())
+        .map(|rd| rd.flatten().filter(|e| read_meta(&e.file_name().to_string_lossy()).is_some()).count())
+        .unwrap_or(0)
+}
+
+/// Snapshot of our agents + all discoverable peers. Pure file reads, so the CLI
+/// can call it directly — a read-only peek never needs to spawn a daemon.
+pub fn list_snapshot() -> Value {
+    cmd_list()
+}
+
 fn cmd_list() -> Value {
     let mut agents = serde_json::Map::new();
     let mut my_socks = std::collections::HashSet::new();
@@ -290,10 +303,8 @@ fn cmd_tail(req: &Value) -> Value {
 }
 
 fn cmd_status() -> Value {
-    let n = std::fs::read_dir(agents_dir())
-        .map(|rd| rd.flatten().filter(|e| read_meta(&e.file_name().to_string_lossy()).is_some()).count())
-        .unwrap_or(0);
-    json!({"ok": true, "pid": std::process::id(), "home": cc_peer_home().to_string_lossy(), "agents": n})
+    json!({"ok": true, "pid": std::process::id(), "home": cc_peer_home().to_string_lossy(),
+           "agents": agent_count()})
 }
 
 fn cmd_shutdown() -> Value {
@@ -310,7 +321,11 @@ fn cmd_shutdown() -> Value {
 async fn dispatch(req: &Value) -> (Value, bool) {
     match req.get("cmd").and_then(|v| v.as_str()) {
         Some("add") => (cmd_add(req).await, false),
-        Some("rm") => (cmd_rm(req).await, false),
+        // idle auto-exit: if removing the last agent empties us, stop the daemon too
+        Some("rm") => {
+            let r = cmd_rm(req).await;
+            (r, agent_count() == 0)
+        }
         Some("list") => (cmd_list(), false),
         Some("send") => (cmd_send(req).await, false),
         Some("receipt") => (cmd_receipt(req).await, false),

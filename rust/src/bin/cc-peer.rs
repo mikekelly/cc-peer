@@ -298,8 +298,21 @@ async fn main() {
             }
         }
         "status" => {
-            ensure_daemon().await;
-            println!("{:#}", request(json!({"cmd": "status"})).await.unwrap_or(json!({})));
+            // read-only: report whether the daemon is up without spawning one
+            let running = daemon::is_running().await;
+            let mut out = json!({
+                "running": running,
+                "agents": daemon::agent_count(),
+                "home": daemon::cc_peer_home().to_string_lossy(),
+            });
+            if running {
+                if let Ok(txt) = std::fs::read_to_string(daemon::cc_peer_home().join("daemon.lock")) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        out["daemon_pid"] = v.get("pid").cloned().unwrap_or(Value::Null);
+                    }
+                }
+            }
+            println!("{out:#}");
         }
         "add" => {
             let auth = getflag(&mut args, "--auth");
@@ -313,8 +326,8 @@ async fn main() {
             println!("{:#}", request(json!({"cmd": "rm", "name": name})).await.unwrap_or(json!({})));
         }
         "list" => {
-            ensure_daemon().await;
-            print_list(&request(json!({"cmd": "list"})).await.unwrap_or(json!({})));
+            // read-only: pure file reads, no daemon needed
+            print_list(&daemon::list_snapshot());
         }
         "send" => {
             let as_agent = getopt(&mut args, "--as").unwrap_or_default();
