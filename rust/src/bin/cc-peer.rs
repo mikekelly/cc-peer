@@ -190,6 +190,18 @@ async fn main() {
                                    "priority": priority, "auth": auth, "wrap": wrap})).await.unwrap_or(json!({}));
             println!("{r:#}");
         }
+        "receipt" => {
+            // consumer-driven: emit a status receipt for a received message
+            let as_agent = getopt(&mut args, "--as").unwrap_or_default();
+            let status = getopt(&mut args, "--status").unwrap_or_else(|| "delivered".into());
+            let reason = getopt(&mut args, "--reason").unwrap_or_default();
+            let to = args.first().cloned().unwrap_or_default();
+            let orig = args.get(1).cloned().unwrap_or_default();
+            ensure_daemon().await;
+            let r = request(json!({"cmd": "receipt", "as": as_agent, "to": to,
+                                   "orig_msg_id": orig, "status": status, "reason": reason})).await.unwrap_or(json!({}));
+            println!("{r:#}");
+        }
         "tail" => {
             let n: u64 = getopt(&mut args, "-n").and_then(|s| s.parse().ok()).unwrap_or(20);
             let name = args.first().cloned().unwrap_or_default();
@@ -197,7 +209,7 @@ async fn main() {
             print_tail(&request(json!({"cmd": "tail", "name": name, "n": n})).await.unwrap_or(json!({})));
         }
         _ => {
-            eprintln!("usage: cc-peer <up|down|status|add|rm|list|send|tail>");
+            eprintln!("usage: cc-peer <up|down|status|add|rm|list|send|receipt|tail>");
             std::process::exit(2);
         }
     }

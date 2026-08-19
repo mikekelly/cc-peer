@@ -50,10 +50,7 @@ fn die(msg: &str) -> ! {
 }
 
 struct Worker {
-    name: String,
-    state: PathBuf,
     require_auth: bool,
-    sock_path: String,
     peer_token: String,
     child_token: String,
     inbox: Arc<Mutex<tokio::fs::File>>,
@@ -121,6 +118,9 @@ impl Worker {
     async fn dispatch(&self, e: &serde_json::Value, origin: &str) {
         match e.get("type").and_then(|v| v.as_str()) {
             Some("user") => {
+                // Pure transport: persist to the inbox and classify origin (peer/child).
+                // Whether to ack, hold, or deny is the consuming agent's policy — it
+                // emits receipts itself via `cc-peer receipt` on its own terms.
                 let content = e.get("message").and_then(|m| m.get("content")).cloned();
                 let from = e.get("from").and_then(|v| v.as_str()).map(str::to_string);
                 let msg_id = e.get("msg_id").and_then(|v| v.as_str()).map(str::to_string);
@@ -129,22 +129,6 @@ impl Worker {
                     "msg_id": msg_id, "priority": e.get("priority"), "content": content,
                 }))
                 .await;
-                if let (Some(from), Some(mid)) = (
-                    e.get("from").and_then(|v| v.as_str()),
-                    e.get("msg_id").and_then(|v| v.as_str()),
-                ) {
-                    if let Some(target) = p::parse_addr(from) {
-                        let receipt = p::receipt_envelope(
-                            &p::uds_addr(&self.sock_path),
-                            mid,
-                            "delivered",
-                            &format!("Received by cc-peer agent {:?}.", self.name),
-                        );
-                        if let Err(ex) = p::send_lines(&target, &[receipt], None).await {
-                            self.append(json!({"kind": "receipt_failed", "detail": ex.to_string()})).await;
-                        }
-                    }
-                }
             }
             Some("control") => {
                 self.append(json!({
@@ -205,15 +189,11 @@ async fn main() -> std::io::Result<()> {
         .await?;
 
     let worker = Arc::new(Worker {
-        name: args.name.clone(),
-        state: args.state.clone(),
         require_auth: args.require_auth,
-        sock_path: sock_path.clone(),
         peer_token,
         child_token,
         inbox: Arc::new(Mutex::new(inbox_file)),
     });
-    let _ = worker.state; // silence unused-field warning; kept for future use
 
     worker.append(json!({"kind": "listening", "sock": sock_path})).await;
     eprintln!("[cc-peer-worker] {:?} pid={pid} sock={sock_path}", args.name);

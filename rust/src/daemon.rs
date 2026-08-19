@@ -198,6 +198,9 @@ fn cmd_list() -> Value {
 }
 
 fn resolve_target(to: &str) -> Option<String> {
+    if to.starts_with("uds:") {
+        return p::parse_addr(to); // a reply address read from an inbox `from` field
+    }
     if to.starts_with('/') && to.ends_with(".sock") {
         return Some(to.to_string());
     }
@@ -247,6 +250,29 @@ async fn cmd_send(req: &Value) -> Value {
     }
 }
 
+/// Emit a status receipt from an agent to a reply address. This is a transport
+/// primitive: the *decision* to hold/deny/deliver is the consuming agent's policy;
+/// cc-peer just carries the receipt it asks for.
+async fn cmd_receipt(req: &Value) -> Value {
+    let as_name = req.get("as").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(m) = read_meta(as_name) else {
+        return json!({"ok": false, "error": format!("no agent {as_name:?}")});
+    };
+    let to = req.get("to").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(target) = resolve_target(to) else {
+        return json!({"ok": false, "error": format!("cannot resolve target {to:?}")});
+    };
+    let my_sock = m.get("sock").and_then(|v| v.as_str()).unwrap_or("");
+    let orig = req.get("orig_msg_id").and_then(|v| v.as_str()).unwrap_or("");
+    let status = req.get("status").and_then(|v| v.as_str()).unwrap_or("delivered");
+    let reason = req.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    let frame = p::receipt_envelope(&p::uds_addr(my_sock), orig, status, reason);
+    match p::send_lines(&target, &[frame], None).await {
+        Ok(()) => json!({"ok": true, "to": target, "status": status, "orig_msg_id": orig}),
+        Err(e) => json!({"ok": false, "error": format!("send failed: {e}")}),
+    }
+}
+
 fn cmd_tail(req: &Value) -> Value {
     let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let n = req.get("n").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
@@ -287,6 +313,7 @@ async fn dispatch(req: &Value) -> (Value, bool) {
         Some("rm") => (cmd_rm(req).await, false),
         Some("list") => (cmd_list(), false),
         Some("send") => (cmd_send(req).await, false),
+        Some("receipt") => (cmd_receipt(req).await, false),
         Some("tail") => (cmd_tail(req), false),
         Some("status") => (cmd_status(), false),
         Some("shutdown") => (cmd_shutdown(), true),
