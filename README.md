@@ -11,6 +11,10 @@ supervising daemon.
 It speaks Claude Code's `uds-messaging` wire protocol directly (reverse-engineered
 from the `claude` binary), so no Claude internals are imported or patched.
 
+> **The protocol itself** is documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+> This top-level README covers the original **Python** prototype; the actively
+> developed **Rust/tokio** port lives in [`rust/`](rust/) (see its README).
+
 > Same-user, same-machine tooling. Every socket, registry entry, and token lives
 > under your own UID (`0700`/`0600`); the OS user account is the trust boundary.
 
