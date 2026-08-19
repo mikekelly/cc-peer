@@ -10,6 +10,7 @@
 
 use cc_peer::daemon;
 use cc_peer::protocol as pr;
+use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::os::unix::process::CommandExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -77,25 +78,100 @@ async fn ensure_daemon() {
     std::process::exit(1);
 }
 
-fn getflag(args: &mut Vec<String>, flag: &str) -> bool {
-    if let Some(i) = args.iter().position(|a| a == flag) {
-        args.remove(i);
-        true
-    } else {
-        false
-    }
+#[derive(Parser)]
+#[command(name = "cc-peer", version, about = "Daemon + stateless CLI for Claude Code's cross-session messaging bus")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
 }
 
-fn getopt(args: &mut Vec<String>, flag: &str) -> Option<String> {
-    if let Some(i) = args.iter().position(|a| a == flag) {
-        if i + 1 < args.len() {
-            let v = args.remove(i + 1);
-            args.remove(i);
-            return Some(v);
-        }
-        args.remove(i);
-    }
-    None
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start the daemon (it also auto-starts on demand)
+    Up,
+    /// Stop the daemon and all its agents
+    Down,
+    /// Show daemon + agent status (does not start a daemon)
+    Status,
+    /// Spawn an agent inbox
+    Add {
+        name: String,
+        /// require a peerToken to send to this inbox
+        #[arg(long)]
+        auth: bool,
+    },
+    /// Stop and remove an agent
+    Rm { name: String },
+    /// List our agents and all peers on the bus (no daemon needed)
+    List,
+    /// Send a message as an agent to a peer (name / pid / socket path / uds: addr)
+    Send {
+        #[arg(long = "as")]
+        as_agent: String,
+        to: String,
+        text: String,
+        /// authenticate with the target's peerToken
+        #[arg(long)]
+        auth: bool,
+        /// wrap as <cross-session-message> so a real Claude renders it natively
+        #[arg(long)]
+        wrap: bool,
+        #[arg(long, default_value = "next")]
+        priority: String,
+        /// block for the next message from that peer and print it
+        #[arg(long = "wait-for-response")]
+        wait_for_response: bool,
+        #[arg(long, default_value_t = 30.0)]
+        timeout: f64,
+        #[arg(long)]
+        pretty: bool,
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Emit a status receipt from an agent (consumer-driven hold/ack policy)
+    Receipt {
+        #[arg(long = "as")]
+        as_agent: String,
+        to: String,
+        msg_id: String,
+        #[arg(long, default_value = "delivered")]
+        status: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Receive from an agent's inbox as JSONL (reads the file directly; no daemon)
+    Recv {
+        name: String,
+        /// cursor: everything after this msg_id
+        #[arg(long)]
+        after: Option<String>,
+        /// full history
+        #[arg(long)]
+        all: bool,
+        /// block until a new message arrives
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 30.0)]
+        timeout: f64,
+        #[arg(long, default_value = "message")]
+        kind: String,
+        #[arg(short = 'n', default_value_t = 20)]
+        n: usize,
+        #[arg(long)]
+        pretty: bool,
+        /// keep the raw <cross-session-message> envelope
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Human-readable view of an agent's recent inbox
+    Tail {
+        name: String,
+        #[arg(short = 'n', default_value_t = 20)]
+        n: u64,
+    },
+    /// (internal) run the daemon serve loop
+    #[command(hide = true)]
+    Daemon,
 }
 
 fn print_list(r: &Value) {
@@ -276,28 +352,25 @@ fn print_tail(r: &Value) {
 
 #[tokio::main]
 async fn main() {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = if args.is_empty() { "help".to_string() } else { args.remove(0) };
-
-    match cmd.as_str() {
-        "daemon" => {
+    match Cli::parse().cmd {
+        Cmd::Daemon => {
             if let Err(e) = daemon::run().await {
                 eprintln!("cc-peer daemon: {e}");
                 std::process::exit(1);
             }
         }
-        "up" => {
+        Cmd::Up => {
             ensure_daemon().await;
             println!("{}", request(json!({"cmd": "status"})).await.unwrap_or(json!({})));
         }
-        "down" => {
+        Cmd::Down => {
             if daemon::is_running().await {
                 println!("{}", request(json!({"cmd": "shutdown"})).await.unwrap_or(json!({})));
             } else {
                 println!("daemon not running");
             }
         }
-        "status" => {
+        Cmd::Status => {
             // read-only: report whether the daemon is up without spawning one
             let running = daemon::is_running().await;
             let mut out = json!({
@@ -314,45 +387,31 @@ async fn main() {
             }
             println!("{out:#}");
         }
-        "add" => {
-            let auth = getflag(&mut args, "--auth");
-            let name = args.first().cloned().unwrap_or_default();
+        Cmd::Add { name, auth } => {
             ensure_daemon().await;
             println!("{:#}", request(json!({"cmd": "add", "name": name, "require_auth": auth})).await.unwrap_or(json!({})));
         }
-        "rm" => {
-            let name = args.first().cloned().unwrap_or_default();
+        Cmd::Rm { name } => {
             ensure_daemon().await;
             println!("{:#}", request(json!({"cmd": "rm", "name": name})).await.unwrap_or(json!({})));
         }
-        "list" => {
-            // read-only: pure file reads, no daemon needed
-            print_list(&daemon::list_snapshot());
+        Cmd::List => {
+            print_list(&daemon::list_snapshot()); // pure file reads, no daemon needed
         }
-        "send" => {
-            let as_agent = getopt(&mut args, "--as").unwrap_or_default();
-            let auth = getflag(&mut args, "--auth");
-            let wrap = getflag(&mut args, "--wrap");
-            let wait_resp = getflag(&mut args, "--wait-for-response");
-            let pretty = getflag(&mut args, "--pretty");
-            let raw = getflag(&mut args, "--raw");
-            let timeout: f64 = getopt(&mut args, "--timeout").and_then(|s| s.parse().ok()).unwrap_or(30.0);
-            let priority = getopt(&mut args, "--priority").unwrap_or_else(|| "next".into());
-            let to = args.first().cloned().unwrap_or_default();
-            let text = args.get(1).cloned().unwrap_or_default();
-
+        Cmd::Send {
+            as_agent, to, text, auth, wrap, priority, wait_for_response, timeout, pretty, raw,
+        } => {
             // snapshot our own inbox position BEFORE sending, so a fast reply isn't missed
             let inbox = daemon::agents_dir().join(&as_agent).join("inbox.jsonl");
-            let baseline = if wait_resp {
+            let baseline = if wait_for_response {
                 read_events(&inbox).iter().filter(|e| matches_kind(e, "message")).count()
             } else {
                 0
             };
-
             ensure_daemon().await;
             let r = request(json!({"cmd": "send", "as": as_agent, "to": to, "text": text,
                                    "priority": priority, "auth": auth, "wrap": wrap})).await.unwrap_or(json!({}));
-            if !wait_resp {
+            if !wait_for_response {
                 println!("{r:#}");
                 return;
             }
@@ -381,41 +440,17 @@ async fn main() {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
         }
-        "receipt" => {
-            // consumer-driven: emit a status receipt for a received message
-            let as_agent = getopt(&mut args, "--as").unwrap_or_default();
-            let status = getopt(&mut args, "--status").unwrap_or_else(|| "delivered".into());
-            let reason = getopt(&mut args, "--reason").unwrap_or_default();
-            let to = args.first().cloned().unwrap_or_default();
-            let orig = args.get(1).cloned().unwrap_or_default();
+        Cmd::Receipt { as_agent, to, msg_id, status, reason } => {
             ensure_daemon().await;
             let r = request(json!({"cmd": "receipt", "as": as_agent, "to": to,
-                                   "orig_msg_id": orig, "status": status, "reason": reason})).await.unwrap_or(json!({}));
+                                   "orig_msg_id": msg_id, "status": status, "reason": reason})).await.unwrap_or(json!({}));
             println!("{r:#}");
         }
-        "tail" => {
-            let n: u64 = getopt(&mut args, "-n").and_then(|s| s.parse().ok()).unwrap_or(20);
-            let name = args.first().cloned().unwrap_or_default();
+        Cmd::Tail { name, n } => {
             ensure_daemon().await;
             print_tail(&request(json!({"cmd": "tail", "name": name, "n": n})).await.unwrap_or(json!({})));
         }
-        "recv" => {
-            // agent-facing receive: reads the inbox file directly (no daemon needed),
-            // JSONL by default. `--wait` blocks for the next message; `--after <id>` is
-            // the cursor for incremental polling; `--all` dumps full history.
-            let after = getopt(&mut args, "--after");
-            let all = getflag(&mut args, "--all");
-            let wait = getflag(&mut args, "--wait");
-            let pretty = getflag(&mut args, "--pretty");
-            let kind = getopt(&mut args, "--kind").unwrap_or_else(|| "message".into());
-            let n: usize = getopt(&mut args, "-n").and_then(|s| s.parse().ok()).unwrap_or(20);
-            let timeout: f64 = getopt(&mut args, "--timeout").and_then(|s| s.parse().ok()).unwrap_or(30.0);
-            let name = args.first().cloned().unwrap_or_default();
-            if name.is_empty() {
-                eprintln!("recv: missing <agent>");
-                std::process::exit(2);
-            }
-            let raw = getflag(&mut args, "--raw");
+        Cmd::Recv { name, after, all, wait, timeout, kind, n, pretty, raw } => {
             let path = daemon::agents_dir().join(&name).join("inbox.jsonl");
             // for `--wait` with no cursor: only report messages that arrive from now on
             let base_len = if wait && after.is_none() {
@@ -441,10 +476,6 @@ async fn main() {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
-        }
-        _ => {
-            eprintln!("usage: cc-peer <up|down|status|add|rm|list|send|receipt|recv|tail>");
-            std::process::exit(2);
         }
     }
 }
