@@ -46,24 +46,6 @@ fn meta_pid(m: &Value) -> i32 {
     m.get("pid").and_then(|v| v.as_i64()).unwrap_or(-1) as i32
 }
 
-/// Remove agent state dirs whose worker PID is dead (ghosts from a previous run).
-fn sweep_dead_agents() -> usize {
-    let mut removed = 0;
-    if let Ok(rd) = std::fs::read_dir(agents_dir()) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            match read_meta(&name) {
-                Some(m) if p::pid_alive(meta_pid(&m)) => {}
-                _ => {
-                    let _ = std::fs::remove_dir_all(e.path());
-                    removed += 1;
-                }
-            }
-        }
-    }
-    removed
-}
-
 /// Remove our own orphaned registry entries: `<pid>.json` with `version=="cc-peer"`
 /// whose PID is dead, plus any matching `<pid>.*.key`. Never touches real sessions.
 fn sweep_orphans() -> usize {
@@ -139,7 +121,9 @@ async fn cmd_add(req: &Value) -> Value {
     json!({"ok": false, "error": "worker did not come up"})
 }
 
-async fn cmd_rm(req: &Value) -> Value {
+/// Stop an agent's worker but KEEP its inbox history on disk. It can be resumed
+/// with `add <name>`, which continues appending to the same inbox.jsonl.
+async fn cmd_stop(req: &Value) -> Value {
     let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let Some(m) = read_meta(name) else {
         return json!({"ok": false, "error": format!("no agent {name:?}")});
@@ -152,15 +136,32 @@ async fn cmd_rm(req: &Value) -> Value {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let _ = std::fs::remove_dir_all(agent_state_dir(name));
-    json!({"ok": true})
+    json!({"ok": true, "stopped": name})
 }
 
-/// Count registered agents (agent dirs with a readable meta.json).
+/// Stop an agent AND delete its inbox history (purge).
+async fn cmd_rm(req: &Value) -> Value {
+    let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let _ = cmd_stop(req).await; // ok if it wasn't running
+    if !agent_state_dir(name).exists() {
+        return json!({"ok": false, "error": format!("no agent {name:?}")});
+    }
+    let _ = std::fs::remove_dir_all(agent_state_dir(name));
+    json!({"ok": true, "removed": name})
+}
+
+/// Count *live* agents (a readable meta.json whose worker pid is alive). Stopped
+/// agents keep their inbox on disk but don't count — so they don't hold the daemon
+/// open, and a stopped agent's history survives across restarts.
 pub fn agent_count() -> usize {
-    std::fs::read_dir(agents_dir())
-        .map(|rd| rd.flatten().filter(|e| read_meta(&e.file_name().to_string_lossy()).is_some()).count())
-        .unwrap_or(0)
+    let Ok(rd) = std::fs::read_dir(agents_dir()) else { return 0 };
+    rd.flatten()
+        .filter(|e| {
+            read_meta(&e.file_name().to_string_lossy())
+                .map(|m| p::pid_alive(meta_pid(&m)))
+                .unwrap_or(false)
+        })
+        .count()
 }
 
 /// Snapshot of our agents + all discoverable peers. Pure file reads, so the CLI
@@ -321,6 +322,7 @@ fn cmd_shutdown() -> Value {
 async fn dispatch(req: &Value) -> (Value, bool) {
     match req.get("cmd").and_then(|v| v.as_str()) {
         Some("add") => (cmd_add(req).await, false),
+        Some("stop") => (cmd_stop(req).await, false),
         Some("rm") => (cmd_rm(req).await, false),
         Some("list") => (cmd_list(), false),
         Some("send") => (cmd_send(req).await, false),
@@ -366,10 +368,8 @@ pub async fn run() -> std::io::Result<()> {
     if swept > 0 {
         eprintln!("[cc-peer-daemon] swept {swept} orphaned registry entr{}", if swept == 1 { "y" } else { "ies" });
     }
-    let ghosts = sweep_dead_agents();
-    if ghosts > 0 {
-        eprintln!("[cc-peer-daemon] swept {ghosts} dead agent dir(s)");
-    }
+    // NB: we intentionally do NOT sweep dead agent dirs — a stopped agent keeps its
+    // inbox history so it can be resumed with `add`. Use `rm` to purge one.
     let sock = control_sock();
     let _ = tokio::fs::remove_file(&sock).await;
     let listener = UnixListener::bind(&sock)?;

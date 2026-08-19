@@ -23,6 +23,9 @@ $BIN send --as alpha secure "hi"         # send as an agent (name / pid / socket
 $BIN send --as alpha secure "hi" --auth  # authenticate with the target's peerToken
 $BIN send --as alpha mike-02 "hi" --wrap # render as <cross-session-message>
 $BIN send --as alpha bob "q?" --wait-for-response --timeout 30   # block for a reply (see below)
+$BIN stop alpha                          # stop the worker, KEEP its inbox history
+$BIN add alpha                           # resume it — inbox.jsonl continues appending
+$BIN rm alpha                            # stop AND purge history
 $BIN tail alpha                          # human view of what alpha received
 # agent-facing receive (JSONL on stdout; reads the inbox file directly):
 $BIN recv alpha                          # last N messages
@@ -120,5 +123,11 @@ address). This keeps cc-peer free of any built-in approval state machine.
 - Same-user, same-machine only. The OS user account is the trust boundary
   (`0700`/`0600`); token auth is enforced on Windows and optional (but functional)
   on macOS/Linux.
-- v0.1 parity with the Python prototype, plus a self-scoped startup sweeper and the
-  consumer-driven `receipt` primitive. Not yet: `tail -f` streaming, `clap`.
+- **Inbox persistence:** an agent's `inbox.jsonl` survives `stop` and daemon
+  restarts; `add`ing the same name resumes and keeps appending. `rm` purges it.
+- **Idle auto-exit:** with no *live* agents, the daemon exits after
+  `CC_PEER_IDLE_SECS` (default 300; 0 disables). Stopped agents keep their history
+  without holding the daemon open.
+- v0.1 parity with the Python prototype, a `clap` CLI (`--help`/`--version`), a
+  self-scoped startup sweeper, and the consumer-driven `receipt` primitive.
+  Not yet: `tail -f` streaming.

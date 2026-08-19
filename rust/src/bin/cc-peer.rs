@@ -100,7 +100,9 @@ enum Cmd {
         #[arg(long)]
         auth: bool,
     },
-    /// Stop and remove an agent
+    /// Stop an agent's worker but keep its inbox history (resume with `add`)
+    Stop { name: String },
+    /// Stop an agent and delete its inbox history (purge)
     Rm { name: String },
     /// List our agents and all peers on the bus (no daemon needed)
     List,
@@ -182,9 +184,9 @@ fn print_list(r: &Value) {
             for (name, a) in m {
                 let pid = a.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
                 let auth = if a.get("require_auth").and_then(|v| v.as_bool()).unwrap_or(false) { "auth" } else { "open" };
-                let alive = if a.get("alive").and_then(|v| v.as_bool()).unwrap_or(false) { "alive" } else { "DEAD" };
+                let alive = if a.get("alive").and_then(|v| v.as_bool()).unwrap_or(false) { "alive" } else { "stopped" };
                 let sock = a.get("sock").and_then(|v| v.as_str()).unwrap_or("");
-                println!("  {name:<18} pid={pid:<7} {auth:<5} {alive:<5} {sock}");
+                println!("  {name:<18} pid={pid:<7} {auth:<5} {alive:<7} {sock}");
             }
         }
         _ => println!("  (none)"),
@@ -390,6 +392,10 @@ async fn main() {
         Cmd::Add { name, auth } => {
             ensure_daemon().await;
             println!("{:#}", request(json!({"cmd": "add", "name": name, "require_auth": auth})).await.unwrap_or(json!({})));
+        }
+        Cmd::Stop { name } => {
+            ensure_daemon().await;
+            println!("{:#}", request(json!({"cmd": "stop", "name": name})).await.unwrap_or(json!({})));
         }
         Cmd::Rm { name } => {
             ensure_daemon().await;
