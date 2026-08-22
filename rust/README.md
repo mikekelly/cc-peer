@@ -69,6 +69,9 @@ $BIN down                                # stop daemon + all agents
   an unknown cursor yields nothing rather than dumping history
 - `recv <agent> --wait [--timeout S]` — block until a new message arrives, print it,
   exit `0`; on timeout, print nothing and exit `1`
+- `recv <agent> --follow` (`-f`) — stream messages continuously as they arrive
+  (`tail -f`), until interrupted. Combine with `--all` (history then stream) or
+  `--after <id>` (from a cursor then stream); default streams only new messages
 - `recv <agent> --after <msg_id> --wait` — block for the next message after a cursor
 - `--kind message|control|all` (default `message`), `--pretty` for a human view
 - **Unwrapped by default**: when a message comes from a real Claude session it
@@ -129,5 +132,5 @@ address). This keeps cc-peer free of any built-in approval state machine.
   `CC_PEER_IDLE_SECS` (default 300; 0 disables). Stopped agents keep their history
   without holding the daemon open.
 - v0.1 parity with the Python prototype, a `clap` CLI (`--help`/`--version`), a
-  self-scoped startup sweeper, and the consumer-driven `receipt` primitive.
-  Not yet: `tail -f` streaming.
+  self-scoped startup sweeper, the consumer-driven `receipt` primitive, and
+  `recv --follow` (`tail -f`) streaming.

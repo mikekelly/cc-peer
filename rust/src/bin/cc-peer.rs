@@ -150,9 +150,12 @@ enum Cmd {
         /// full history
         #[arg(long)]
         all: bool,
-        /// block until a new message arrives
+        /// block until a new message arrives, print it, and exit
         #[arg(long)]
         wait: bool,
+        /// stream messages continuously as they arrive (tail -f); runs until interrupted
+        #[arg(long, short = 'f')]
+        follow: bool,
         #[arg(long, default_value_t = 30.0)]
         timeout: f64,
         #[arg(long, default_value = "message")]
@@ -456,8 +459,37 @@ async fn main() {
             ensure_daemon().await;
             print_tail(&request(json!({"cmd": "tail", "name": name, "n": n})).await.unwrap_or(json!({})));
         }
-        Cmd::Recv { name, after, all, wait, timeout, kind, n, pretty, raw } => {
+        Cmd::Recv { name, after, all, wait, follow, timeout, kind, n, pretty, raw } => {
             let path = daemon::agents_dir().join(&name).join("inbox.jsonl");
+            if follow {
+                // stream continuously (tail -f). Start from history (--all), a cursor
+                // (--after), or "now" (default); then emit each new message as it lands.
+                let filt_now = |evs: &[Value]| evs.iter().filter(|e| matches_kind(e, &kind)).count();
+                let mut emitted = if all {
+                    0
+                } else if let Some(cur) = &after {
+                    let evs = read_events(&path);
+                    let filt: Vec<&Value> = evs.iter().filter(|e| matches_kind(e, &kind)).collect();
+                    let mut idx = None;
+                    for (i, e) in filt.iter().enumerate() {
+                        if e.get("msg_id").and_then(|v| v.as_str()) == Some(cur.as_str()) {
+                            idx = Some(i + 1);
+                        }
+                    }
+                    idx.unwrap_or(filt.len()) // unknown cursor -> stream from now
+                } else {
+                    filt_now(&read_events(&path)) // default: only new
+                };
+                loop {
+                    let filt: Vec<Value> =
+                        read_events(&path).into_iter().filter(|e| matches_kind(e, &kind)).collect();
+                    if filt.len() > emitted {
+                        emit_events(&prepare(filt[emitted..].to_vec(), raw), pretty);
+                        emitted = filt.len();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+            }
             // for `--wait` with no cursor: only report messages that arrive from now on
             let base_len = if wait && after.is_none() {
                 read_events(&path).iter().filter(|e| matches_kind(e, &kind)).count()
