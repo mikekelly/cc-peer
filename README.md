@@ -72,5 +72,12 @@ and correctly classifies the sender. `--auth` on send reads the target's publish
 ## Status
 
 v0.1 — working core (daemon, workers, CLI, discovery, receipts, optional token
-auth). Not yet: message priorities beyond pass-through, hold/approval handling on
-the receive side, a `tail -f` stream, and a single-binary port (Go/Rust).
+auth). This Python prototype covers the essentials; the [`rust/`](rust/) port
+carries the further work (blocking/streaming receive, persistence, singleton
+daemon, `clap` CLI).
+
+## License
+
+[MIT](LICENSE). Unofficial and not affiliated with Anthropic — cc-peer is an
+independent implementation of a protocol reverse-engineered from the `claude`
+binary (see [`docs/PROTOCOL.md`](docs/PROTOCOL.md)).

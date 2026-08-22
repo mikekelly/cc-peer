@@ -3,6 +3,8 @@ name = "cc-peer"
 version = "0.1.0"
 edition = "2021"
 description = "Daemon + stateless CLI for Claude Code's cross-session messaging bus (Rust port)"
+license = "MIT"
+repository = "https://github.com/mikekelly/cc-peer"
 
 [lib]
 name = "cc_peer"
