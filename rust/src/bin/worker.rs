@@ -1,14 +1,18 @@
 //! cc-peer worker: one process = one addressable agent inbox.
 //!
-//! Binds `/tmp/cc-socks/<pid>.sock`, registers in `~/.claude/sessions` so real
-//! Claude sessions discover it, publishes a `peerToken` key file, persists every
-//! inbound message to `<state>/inbox.jsonl`, and replies to peer messages with a
-//! delivery receipt.
+//! Binds `$XDG_RUNTIME_DIR/cc-socks/<pid>.sock`, registers in `~/.claude/sessions`
+//! so real Claude sessions discover it, publishes a `peerToken` key file, and
+//! persists every inbound frame to `<state>/inbox.jsonl`.
+//!
+//! It also sends on its agent's behalf, over a private `<state>/ctl.sock`.
+//! Sending must come from this process: a Claude session checks that the process
+//! that connected to it is the one listening on the `from` address, and only then
+//! sends receipts (held / delivered / denied …) back there.
 //!
 //!   cc-peer-worker --name NAME --state DIR [--require-auth]
 
 use cc_peer::protocol as p;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -57,7 +61,7 @@ struct Worker {
 }
 
 impl Worker {
-    async fn append(&self, mut rec: serde_json::Value) {
+    async fn append(&self, mut rec: Value) {
         rec["_ts"] = json!(p::now_ms());
         let line = format!("{}\n", rec);
         let mut f = self.inbox.lock().await;
@@ -85,7 +89,7 @@ impl Worker {
                     }
                     continue;
                 }
-                let e: serde_json::Value = match serde_json::from_slice(line) {
+                let e: Value = match serde_json::from_slice(line) {
                     Ok(v) => v,
                     Err(_) => {
                         if self.require_auth && authed.is_none() {
@@ -110,39 +114,72 @@ impl Worker {
                 if self.require_auth && authed.is_none() {
                     return;
                 }
-                self.dispatch(&e, authed.unwrap_or("peer")).await;
+                self.dispatch(&e, authed).await;
             }
         }
     }
 
-    async fn dispatch(&self, e: &serde_json::Value, origin: &str) {
+    async fn dispatch(&self, e: &Value, authed: Option<&str>) {
+        // Pure transport: persist and classify. Whether to ack, hold, or deny is
+        // the consuming agent's policy (`cc-peer receipt`).
+        let origin = authed.unwrap_or("peer");
         match e.get("type").and_then(|v| v.as_str()) {
             Some("user") => {
-                // Pure transport: persist to the inbox and classify origin (peer/child).
-                // Whether to ack, hold, or deny is the consuming agent's policy — it
-                // emits receipts itself via `cc-peer receipt` on its own terms.
-                let content = e.get("message").and_then(|m| m.get("content")).cloned();
-                let from = e.get("from").and_then(|v| v.as_str()).map(str::to_string);
-                let msg_id = e.get("msg_id").and_then(|v| v.as_str()).map(str::to_string);
                 self.append(json!({
-                    "kind": "message", "origin": origin, "from": from,
-                    "msg_id": msg_id, "priority": e.get("priority"), "content": content,
+                    "kind": "message", "origin": origin, "authenticated": authed.is_some(),
+                    "from": e.get("from"), "msg_id": e.get("msg_id"), "priority": e.get("priority"),
+                    "content": e.get("message").and_then(|m| m.get("content")),
                 }))
                 .await;
             }
             Some("control") => {
-                self.append(json!({
-                    "kind": "control", "action": e.get("action"),
-                    "status": e.get("status"), "orig_msg_id": e.get("orig_msg_id"),
-                    "from": e.get("from"),
-                }))
-                .await;
+                // keep the whole frame: receipts carry status_detail / drop_reason etc.
+                let mut rec = e.clone();
+                if let Some(o) = rec.as_object_mut() {
+                    o.remove("type");
+                    o.insert("kind".into(), json!("control"));
+                    o.insert("authenticated".into(), json!(authed.is_some()));
+                }
+                self.append(rec).await;
             }
             other => {
                 self.append(json!({"kind": "unknown", "type": other})).await;
             }
         }
     }
+}
+
+/// One JSON request per connection on the private control socket:
+/// `{"to": "<socket path>", "frames": [...], "token": "<peerToken>"|null}`.
+async fn handle_ctl(mut conn: UnixStream) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 65536];
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.contains(&b'\n') {
+                    break;
+                }
+            }
+        }
+    }
+    let line = buf.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let resp = match serde_json::from_slice::<Value>(line) {
+        Err(e) => json!({"ok": false, "error": format!("bad request: {e}")}),
+        Ok(req) => {
+            let to = req.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            let frames: Vec<Value> = req.get("frames").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let token = req.get("token").and_then(|v| v.as_str());
+            match p::send_lines(to, &frames, token).await {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => json!({"ok": false, "error": format!("cannot reach {to}: {e}")}),
+            }
+        }
+    };
+    let _ = conn.write_all(format!("{resp}\n").as_bytes()).await;
+    let _ = conn.flush().await;
 }
 
 async fn cleanup(paths: &[PathBuf]) {
@@ -163,24 +200,31 @@ async fn main() -> std::io::Result<()> {
     let listener = UnixListener::bind(&sock_path)?;
     p::set_mode(std::path::Path::new(&sock_path), 0o600)?;
 
-    let proc_start = p::proc_lstart(pid).await;
+    tokio::fs::create_dir_all(&args.state).await.ok();
+    let ctl_path = args.state.join("ctl.sock");
+    let _ = tokio::fs::remove_file(&ctl_path).await;
+    let ctl = UnixListener::bind(&ctl_path)?;
+    p::set_mode(&ctl_path, 0o600)?;
+
+    let proc_start = p::proc_start(pid);
     let (peer_token, child_token) = (p::token_hex16(), p::token_hex16());
-    let reg = p::Registration::new(pid, &args.name, &sock_path, uuidish(), proc_start.clone());
+    let reg = p::Registration::new(pid, &args.name, &sock_path, p::new_uuid(), proc_start.clone());
     let reg_file = p::write_registration(&reg).await?;
     let key_file = p::publish_key(pid, &sock_path, &peer_token, proc_start).await?;
 
-    tokio::fs::create_dir_all(&args.state).await.ok();
     // advertise identity for a supervising daemon
+    let meta = args.state.join("meta.json");
     tokio::fs::write(
-        args.state.join("meta.json"),
+        &meta,
         serde_json::to_vec(&json!({
-            "name": args.name, "pid": pid, "sock": sock_path,
+            "name": args.name, "pid": pid, "sock": sock_path, "ctl": ctl_path,
             "peerToken": peer_token, "childToken": child_token,
             "require_auth": args.require_auth, "startedAt": p::now_ms(),
         }))?,
     )
     .await
     .ok();
+    p::set_mode(&meta, 0o600).ok();
 
     let inbox_file = tokio::fs::OpenOptions::new()
         .create(true)
@@ -198,7 +242,7 @@ async fn main() -> std::io::Result<()> {
     worker.append(json!({"kind": "listening", "sock": sock_path})).await;
     eprintln!("[cc-peer-worker] {:?} pid={pid} sock={sock_path}", args.name);
 
-    let cleanup_paths = vec![PathBuf::from(&sock_path), reg_file, key_file];
+    let cleanup_paths = vec![PathBuf::from(&sock_path), ctl_path.clone(), reg_file, key_file];
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
@@ -210,21 +254,15 @@ async fn main() -> std::io::Result<()> {
                     tokio::spawn(async move { w.handle(conn).await; });
                 }
             }
+            accepted = ctl.accept() => {
+                if let Ok((conn, _)) = accepted {
+                    tokio::spawn(handle_ctl(conn));
+                }
+            }
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
         }
     }
     cleanup(&cleanup_paths).await;
     Ok(())
-}
-
-/// A cheap random UUID-ish string (avoids a uuid dependency for v0.1).
-fn uuidish() -> String {
-    use rand::RngCore;
-    let mut b = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h = hex::encode(b);
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }

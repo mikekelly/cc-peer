@@ -1,8 +1,8 @@
 //! cc-peer daemon: supervises agent workers and exposes a control socket.
 //!
 //! Control plane only — messages flow directly over the cc-socks bus via the
-//! workers. The daemon spawns/kills one worker process per agent, sends on an
-//! agent's behalf (so receipts route back to that worker), and on startup sweeps
+//! workers. The daemon spawns/kills one worker process per agent, has an agent's
+//! worker send on its behalf (so receipts route back to it), and on startup sweeps
 //! its own orphaned registry entries (dead PID + `version=="cc-peer"`).
 
 use crate::protocol as p;
@@ -200,9 +200,11 @@ fn cmd_list() -> Value {
             json!({
                 "name": pe.reg.name,
                 "pid": pe.reg.pid,
+                "sessionId": pe.reg.session_id,
                 "kind": pe.reg.kind,
                 "status": pe.reg.status,
                 "cwd": pe.reg.cwd,          // surfaced here, unlike ListAgents
+                "version": pe.reg.version,
                 "alive": pe.alive,
                 "sock": pe.reg.messaging_socket_path,
             })
@@ -211,55 +213,70 @@ fn cmd_list() -> Value {
     json!({"ok": true, "agents": agents, "peers": peers})
 }
 
-fn resolve_target(to: &str) -> Option<String> {
-    if to.starts_with("uds:") {
-        return p::parse_addr(to); // a reply address read from an inbox `from` field
+fn resolve_target(to: &str) -> Result<String, String> {
+    p::resolve_peer(to, &p::read_registry())
+}
+
+/// Ask an agent's worker to write frames to `target`. The worker, not the daemon,
+/// must make the connection: receivers verify the connecting PID against the
+/// `from` address before they send receipts back.
+async fn send_via_worker(meta: &Value, target: &str, frames: Vec<Value>, token: Option<String>) -> Result<(), String> {
+    let ctl = meta.get("ctl").and_then(|v| v.as_str()).ok_or("agent was started by an older cc-peer; run `cc-peer stop <name>` then `cc-peer add <name>`")?;
+    if !p::pid_alive(meta_pid(meta)) {
+        return Err("agent is stopped; run `cc-peer add <name>` to restart it".into());
     }
-    if to.starts_with('/') && to.ends_with(".sock") {
-        return Some(to.to_string());
+    let mut conn = UnixStream::connect(ctl).await.map_err(|e| format!("agent worker unreachable: {e}"))?;
+    let req = json!({"to": target, "frames": frames, "token": token});
+    conn.write_all(format!("{req}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    conn.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+    let line = buf.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let r: Value = serde_json::from_slice(line).map_err(|_| "no answer from agent worker".to_string())?;
+    if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(())
+    } else {
+        Err(r.get("error").and_then(|v| v.as_str()).unwrap_or("send failed").to_string())
     }
-    if to.chars().all(|c| c.is_ascii_digit()) && !to.is_empty() {
-        return Some(p::socket_path_for(to.parse().ok()?).to_string_lossy().into_owned());
-    }
-    if let Some(m) = read_meta(to) {
-        return m.get("sock").and_then(|v| v.as_str()).map(String::from);
-    }
-    for pe in p::read_registry() {
-        if pe.reg.name == to && pe.alive {
-            return Some(pe.reg.messaging_socket_path);
-        }
-    }
-    None
 }
 
 async fn cmd_send(req: &Value) -> Value {
     let as_name = req.get("as").and_then(|v| v.as_str()).unwrap_or("");
     let Some(m) = read_meta(as_name) else {
-        return json!({"ok": false, "error": format!("no agent {as_name:?} to send as")});
+        return json!({"ok": false, "error": format!("no agent {as_name:?} to send as; run `cc-peer add {as_name}` first")});
     };
     let to = req.get("to").and_then(|v| v.as_str()).unwrap_or("");
-    let Some(target) = resolve_target(to) else {
-        return json!({"ok": false, "error": format!("cannot resolve target {to:?}")});
+    let target = match resolve_target(to) {
+        Ok(t) => t,
+        Err(e) => return json!({"ok": false, "error": e}),
     };
     let my_sock = m.get("sock").and_then(|v| v.as_str()).unwrap_or("");
     let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let priority = req.get("priority").and_then(|v| v.as_str()).unwrap_or("next");
-    let wrap = req.get("wrap").and_then(|v| v.as_bool()).unwrap_or(false);
-    let env = p::user_envelope(
-        text,
-        &p::uds_addr(my_sock),
-        priority,
-        if wrap { Some(as_name) } else { None },
-        if wrap { Some("default") } else { None },
-    );
-    let token = if req.get("auth").and_then(|v| v.as_bool()).unwrap_or(false) {
-        p::read_peer_token(&target)
-    } else {
+    let mode = req.get("mode").and_then(|v| v.as_str()).filter(|m| !m.is_empty());
+    if let Some(md) = mode {
+        if !p::MODES.contains(&md) {
+            return json!({"ok": false, "error": format!("--mode must be one of {:?}", p::MODES)});
+        }
+    }
+    let env = p::user_envelope(text, &p::uds_addr(my_sock), priority, as_name, mode);
+    // Authenticate as a peer whenever the target published a key (Claude Code sessions do).
+    let token = if req.get("no_auth").and_then(|v| v.as_bool()).unwrap_or(false) {
         None
+    } else {
+        p::read_peer_token(&target)
     };
+    let authenticated = token.is_some();
     let msg_id = env.get("msg_id").cloned();
-    match p::send_lines(&target, &[env], token.as_deref()).await {
-        Ok(()) => json!({"ok": true, "msg_id": msg_id, "to": target, "authenticated": token.is_some()}),
+    match send_via_worker(&m, &target, vec![env], token).await {
+        Ok(()) => {
+            let mut r = json!({"ok": true, "msg_id": msg_id, "to": target, "authenticated": authenticated,
+                               "mode": mode});
+            if mode.is_none() {
+                r["note"] = json!("no --mode given: a session running with bypassed permissions will hold this \
+                                   message until its user approves it");
+            }
+            r
+        }
         Err(e) => json!({"ok": false, "error": format!("send failed: {e}")}),
     }
 }
@@ -273,15 +290,16 @@ async fn cmd_receipt(req: &Value) -> Value {
         return json!({"ok": false, "error": format!("no agent {as_name:?}")});
     };
     let to = req.get("to").and_then(|v| v.as_str()).unwrap_or("");
-    let Some(target) = resolve_target(to) else {
-        return json!({"ok": false, "error": format!("cannot resolve target {to:?}")});
+    let target = match resolve_target(to) {
+        Ok(t) => t,
+        Err(e) => return json!({"ok": false, "error": e}),
     };
     let my_sock = m.get("sock").and_then(|v| v.as_str()).unwrap_or("");
     let orig = req.get("orig_msg_id").and_then(|v| v.as_str()).unwrap_or("");
     let status = req.get("status").and_then(|v| v.as_str()).unwrap_or("delivered");
     let reason = req.get("reason").and_then(|v| v.as_str()).unwrap_or("");
     let frame = p::receipt_envelope(&p::uds_addr(my_sock), orig, status, reason);
-    match p::send_lines(&target, &[frame], None).await {
+    match send_via_worker(&m, &target, vec![frame], None).await {
         Ok(()) => json!({"ok": true, "to": target, "status": status, "orig_msg_id": orig}),
         Err(e) => json!({"ok": false, "error": format!("send failed: {e}")}),
     }

@@ -4,8 +4,8 @@
 //!   cc-peer up | down | status
 //!   cc-peer add <name> [--auth]
 //!   cc-peer rm  <name>
-//!   cc-peer list
-//!   cc-peer send --as <agent> <to> <text> [--auth] [--wrap] [--priority P]
+//!   cc-peer list [--json] [--all]
+//!   cc-peer send --as <agent> <to> <text> [--mode bypass|prompting] [--priority P]
 //!   cc-peer tail <name> [-n N]
 
 use cc_peer::daemon;
@@ -78,6 +78,21 @@ async fn ensure_daemon() {
     std::process::exit(1);
 }
 
+/// Print a failed daemon response to stderr and exit 1.
+fn fail(r: &Value) -> ! {
+    let msg = r.get("error").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| r.to_string());
+    eprintln!("cc-peer: {msg}");
+    std::process::exit(1);
+}
+
+/// Print a daemon response; exit 1 if it reports failure.
+fn report(r: Value) {
+    if r.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        fail(&r);
+    }
+    println!("{r:#}");
+}
+
 #[derive(Parser)]
 #[command(name = "cc-peer", version, about = "Daemon + stateless CLI for Claude Code's cross-session messaging bus")]
 struct Cli {
@@ -104,21 +119,37 @@ enum Cmd {
     Stop { name: String },
     /// Stop an agent and delete its inbox history (purge)
     Rm { name: String },
-    /// List our agents and all peers on the bus (no daemon needed)
-    List,
-    /// Send a message as an agent to a peer (name / pid / socket path / uds: addr)
+    /// List our agents and the live sessions on the bus (no daemon needed)
+    List {
+        /// machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// also show registry entries whose process has exited
+        #[arg(long)]
+        all: bool,
+    },
+    /// Send a message as an agent to a session (name / pid / session id / socket path / uds: addr)
     Send {
         #[arg(long = "as")]
         as_agent: String,
         to: String,
         text: String,
-        /// authenticate with the target's peerToken
-        #[arg(long)]
+        /// The permission mode YOU (the sending agent) run under: `bypass` if you run
+        /// without permission prompts, `prompting` otherwise. A receiving session
+        /// holds the message for its user's approval when this doesn't match its own
+        /// mode, or when it is omitted and the receiver runs in bypass mode.
+        #[arg(long, env = "CC_PEER_MODE", value_parser = ["bypass", "prompting"])]
+        mode: Option<String>,
+        /// don't authenticate with the target's published peerToken
+        #[arg(long = "no-auth")]
+        no_auth: bool,
+        /// (no-op: authentication is now automatic)
+        #[arg(long, hide = true)]
         auth: bool,
-        /// wrap as <cross-session-message> so a real Claude renders it natively
-        #[arg(long)]
+        /// (no-op: messages are always wrapped now)
+        #[arg(long, hide = true)]
         wrap: bool,
-        #[arg(long, default_value = "next")]
+        #[arg(long, default_value = "next", value_parser = ["now", "next", "later"])]
         priority: String,
         /// block for the next message from that peer and print it
         #[arg(long = "wait-for-response")]
@@ -179,7 +210,7 @@ enum Cmd {
     Daemon,
 }
 
-fn print_list(r: &Value) {
+fn print_list(r: &Value, all: bool) {
     println!("== cc-peer agents ==");
     let agents = r.get("agents").and_then(|v| v.as_object());
     match agents {
@@ -194,15 +225,20 @@ fn print_list(r: &Value) {
         }
         _ => println!("  (none)"),
     }
-    println!("== other peers on the bus ==");
+    println!("== live sessions on the bus ==");
     if let Some(peers) = r.get("peers").and_then(|v| v.as_array()) {
         for p in peers {
+            let alive = p.get("alive").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !alive && !all {
+                continue;
+            }
             let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("?");
             let pid = p.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
             let kind = p.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
             let status = p.get("status").and_then(|v| v.as_str()).unwrap_or("?");
             let cwd = p.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            println!("  {name:<28} pid={pid:<7} {kind:<11} {status:<6} {cwd}");
+            let dead = if alive { "" } else { " [exited]" };
+            println!("  {name:<28} pid={pid:<7} {kind:<11} {status:<6} {cwd}{dead}");
         }
     }
 }
@@ -394,21 +430,31 @@ async fn main() {
         }
         Cmd::Add { name, auth } => {
             ensure_daemon().await;
-            println!("{:#}", request(json!({"cmd": "add", "name": name, "require_auth": auth})).await.unwrap_or(json!({})));
+            report(request(json!({"cmd": "add", "name": name, "require_auth": auth})).await.unwrap_or(json!({})));
         }
         Cmd::Stop { name } => {
             ensure_daemon().await;
-            println!("{:#}", request(json!({"cmd": "stop", "name": name})).await.unwrap_or(json!({})));
+            report(request(json!({"cmd": "stop", "name": name})).await.unwrap_or(json!({})));
         }
         Cmd::Rm { name } => {
             ensure_daemon().await;
-            println!("{:#}", request(json!({"cmd": "rm", "name": name})).await.unwrap_or(json!({})));
+            report(request(json!({"cmd": "rm", "name": name})).await.unwrap_or(json!({})));
         }
-        Cmd::List => {
-            print_list(&daemon::list_snapshot()); // pure file reads, no daemon needed
+        Cmd::List { json, all } => {
+            let mut r = daemon::list_snapshot(); // pure file reads, no daemon needed
+            if json {
+                if !all {
+                    if let Some(peers) = r.get_mut("peers").and_then(|v| v.as_array_mut()) {
+                        peers.retain(|p| p.get("alive").and_then(|v| v.as_bool()) == Some(true));
+                    }
+                }
+                println!("{r:#}");
+            } else {
+                print_list(&r, all);
+            }
         }
         Cmd::Send {
-            as_agent, to, text, auth, wrap, priority, wait_for_response, timeout, pretty, raw,
+            as_agent, to, text, mode, no_auth, auth: _, wrap: _, priority, wait_for_response, timeout, pretty, raw,
         } => {
             // snapshot our own inbox position BEFORE sending, so a fast reply isn't missed
             let inbox = daemon::agents_dir().join(&as_agent).join("inbox.jsonl");
@@ -419,15 +465,16 @@ async fn main() {
             };
             ensure_daemon().await;
             let r = request(json!({"cmd": "send", "as": as_agent, "to": to, "text": text,
-                                   "priority": priority, "auth": auth, "wrap": wrap})).await.unwrap_or(json!({}));
+                                   "priority": priority, "mode": mode, "no_auth": no_auth})).await.unwrap_or(json!({}));
+            if r.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                fail(&r); // send failed — surface the error, don't wait
+            }
             if !wait_for_response {
                 println!("{r:#}");
                 return;
             }
-            if r.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-                println!("{r:#}"); // send failed — surface the error, don't wait
-                std::process::exit(1);
-            }
+            let my_msg = r.get("msg_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let ctl_baseline = read_events(&inbox).iter().filter(|e| matches_kind(e, "control")).count();
             // block for the next message FROM the peer we messaged (receipts are kind=control,
             // so they're skipped). A reply isn't guaranteed — hence the timeout.
             let expect_from = pr::uds_addr(r.get("to").and_then(|v| v.as_str()).unwrap_or(""));
@@ -443,6 +490,20 @@ async fn main() {
                     emit_events(&prepare(vec![ev], raw), pretty);
                     return;
                 }
+                // a receipt saying the message will never reach the other Claude ends the wait
+                let refused = read_events(&inbox)
+                    .into_iter()
+                    .filter(|e| matches_kind(e, "control"))
+                    .skip(ctl_baseline)
+                    .find(|e| {
+                        e.get("orig_msg_id").and_then(|v| v.as_str()) == Some(my_msg.as_str())
+                            && matches!(e.get("status").and_then(|v| v.as_str()),
+                                        Some("denied" | "expired" | "refused" | "dropped"))
+                    });
+                if let Some(ev) = refused {
+                    eprintln!("cc-peer: message not delivered: {ev}");
+                    std::process::exit(2);
+                }
                 if std::time::Instant::now() >= deadline {
                     std::process::exit(1); // no response within timeout
                 }
@@ -453,7 +514,7 @@ async fn main() {
             ensure_daemon().await;
             let r = request(json!({"cmd": "receipt", "as": as_agent, "to": to,
                                    "orig_msg_id": msg_id, "status": status, "reason": reason})).await.unwrap_or(json!({}));
-            println!("{r:#}");
+            report(r);
         }
         Cmd::Tail { name, n } => {
             ensure_daemon().await;

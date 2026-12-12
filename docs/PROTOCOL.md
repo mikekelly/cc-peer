@@ -4,10 +4,25 @@ How Claude Code sessions on one machine discover each other and exchange message
 (`ListAgents` / `SendMessage`, and the delivery notices you see). Reconstructed by
 reverse-engineering the `claude` binary and observing live behavior.
 
-> **Status:** unofficial, reverse-engineered. Observed on Claude Code **2.1.234 /
-> 2.1.235**, macOS, August 2026. Field names are taken from the binary; where a
-> behavior is inferred from observation rather than confirmed in code it is marked
-> _(inferred)_. `cc-peer` (this repo) is an independent implementation of it.
+> **Status:** unofficial, reverse-engineered. First observed on Claude Code
+> 2.1.234 / 2.1.235 (macOS, August 2026); rechecked against **2.1.330 / 2.1.337
+> on Linux, December 2026** (see "Changes since 2.1.235" below). Field names are
+> taken from the binary; where a behavior is inferred from observation rather than
+> confirmed in code it is marked _(inferred)_. None of this is a documented
+> interface. The only supported scripting surface nearby is `claude agents --json`
+> (lists live sessions; no socket path, no send). `cc-peer` (this repo) is an
+> independent implementation of the protocol.
+
+## Changes since 2.1.235 (what broke cc-peer 0.1)
+
+| Change | Effect on a third-party peer |
+|---|---|
+| `procStart` on Linux is the `starttime` field of `/proc/<pid>/stat` (clock ticks), not `ps -o lstart` text; `ps` is still used on macOS | an entry with the wrong format fails the PID-reuse check, so `ListAgents` / `claude agents` hide it and Claude sessions can't send to it |
+| `msg_id` must be a UUID | `cc-msg-<hex>` ids are dropped from the message origin, so receipts can't be correlated |
+| `from-mode` must be `bypass` or `prompting`, and the wrapper must rebuild byte for byte | `from-mode="default"` invalidates the whole wrapper, so the message counts as unattributed and unmoded |
+| Receiving sessions hold any message whose sender's mode class differs from their own, or that asserts none while they run in bypass mode | messages sent without a matching `from-mode` wait for the receiving user's approval |
+| Receipts are sent only to a `from` socket whose listener is the PID that connected (`SO_PEERCRED`) | a daemon that connects on behalf of a separate inbox process never gets receipts |
+| New registry fields `peerFeatures`, `pidDomain`, `hostSessionId`, `bridgeSessionId`; key files also carry `pidDomain`; new control actions `notify_when_idle`, `peer_idle_notice`, `yield_artifact_replies`, …; receipt statuses `refused` (`expired` + `status_detail: "refused"`) and `dropped` | optional; a peer that ignores them still works |
 
 ---
 
@@ -48,9 +63,11 @@ removes it on clean exit. A reader enumerates the directory and parses each file
   "sessionId": "53955d6d-dc04-491e-aff2-475bcbb5bf3b",
   "cwd": "/Users/mike",
   "startedAt": 1787133538260,
-  "procStart": "Wed Aug 19 09:58:56 2026",
+  "procStart": "Wed Aug 19 09:58:56 2026",   // Linux: "110879828" (/proc starttime)
   "version": "2.1.235",
   "peerProtocol": 1,
+  "peerFeatures": ["notify_idle", "reply_across_default_dirs", "artifact_yield"],
+  "pidDomain": "linux:<machine-id>:pid:[<pid-ns inode>]",
   "kind": "interactive",           // interactive | bg
   "entrypoint": "cli",             // cli | claude-desktop
   "messagingSocketPath": "/tmp/cc-socks/46616.sock",
@@ -72,8 +89,9 @@ so a robust reader must treat them as optional.
 a reader checks:
 
 1. **PID alive?** — `kill(pid, 0)`.
-2. **`procStart` still matches?** — compares the stored process start-time against
-   `ps -o lstart= -p <pid>`. This is a **PID-reuse guard**: if a session crashed and
+2. **`procStart` still matches?** — compares the stored process start token against
+   the live one: on Linux the `starttime` field (22) of `/proc/<pid>/stat`; on macOS
+   `ps -o lstart= -p <pid>` (C locale, UTC). This is a **PID-reuse guard**: if a session crashed and
    the PID was recycled, the start-times differ and the stale entry is ignored.
 
 There is no TTL and no lease renewal — a session is "present" exactly while it runs
@@ -156,12 +174,13 @@ the receiver parses line by line.
   "from": "uds:/tmp/cc-socks/47694.sock",
   "priority": "next",                 // now | next | later
   "msgV": 1,
-  "msg_id": "cc-msg-<32 hex>"
+  "msg_id": "<uuid v4>"
 }
 ```
 
 - **`from`** is the sender's reply address (§5.4). Top-level, sibling of `message`.
-- **`msg_id`** is `cc-msg-` + 32 hex; every frame carries `msgV: 1` + a fresh id.
+- **`msg_id`** is a v4 UUID (older builds used `cc-msg-` + 32 hex, which current
+  receivers no longer correlate); every frame carries `msgV: 1` + a fresh id.
 - `priority` maps to how the receiver injects the message.
 
 ### 5.3 The `<cross-session-message>` wrapper
@@ -179,12 +198,19 @@ the actual message text
 
 - `from` — reply address (same as the envelope `from`)
 - `from-name` — the sender's human-readable session name
-- `from-mode` — the sender's permission mode (e.g. `bypass`, `default`); this drives
-  the receiver's hold decision (§6)
+- `from-mode` — the sender's permission-mode class, `bypass` or `prompting`; this
+  drives the receiver's hold decision (§6)
+
+The receiver parses the wrapper with a strict pattern — attributes in the order
+`from`, `from-session`, `hop-chain`, `from-name`, `from-mode`, `from-plugin`, each
+optional, then `>\n`, the body, `\n</cross-session-message>` — and rebuilds it from
+the parsed parts; if the rebuild differs, the wrapper is ignored and the message
+is treated as unattributed with no mode. `from-name` may not contain `"`, `<`, `>`
+or line breaks. Nested tags in the body are escaped (`<\/agent-message>`).
 
 These attributes are **written into the message text by the sender**, so they are
-self-asserted (see §7). A richer internal address form also exists carrying
-`from=`, `from-session=`, and `hop-chain=` attributes.
+self-asserted (see §8). Claude sessions also send `from-session` (their host
+session id) and, for subagents, an inner `<agent-message from="…">` wrapper.
 
 ### 5.4 Reply-address codec (`uds:`)
 
@@ -204,10 +230,10 @@ you can't point a reply at an arbitrary file.
   "type": "control",
   "action": "peer_message_status",
   "status": "held",                  // held | delivered | denied | expired
-  "orig_msg_id": "cc-msg-…",         // the message this status is about
+  "orig_msg_id": "<uuid>",           // the message this status is about
   "from": "uds:/tmp/cc-socks/…",
   "msgV": 1,
-  "msg_id": "cc-msg-…"
+  "msg_id": "<uuid>"
 }
 ```
 
@@ -223,8 +249,15 @@ it's simply injected into the recipient.
 
 Receipts exist for **one** thing: the **hold-for-approval lifecycle**. A recipient's
 permission mode may *hold* an incoming peer message pending the user's approval
-("permission-mode parity", keyed off `from-mode`). When that happens the sender
-receives a status lifecycle:
+("permission-mode parity", keyed off `from-mode`). The receiver classes its own
+mode as `bypass` (bypass-permissions mode) or `prompting` (anything else), then:
+
+- the sender asserts a `from-mode` → deliver if it equals the receiver's class, else hold;
+- no `from-mode` → deliver if the receiver is `prompting`, hold if it is `bypass`;
+- a `crossSessionInbound` setting (`accept` / `refuse` / hold) and an "always
+  deliver" choice the user can make while reviewing override this.
+
+When a message is held the sender receives a status lifecycle:
 
 ```
 held  ──▶  delivered   (approved & released)
@@ -237,6 +270,12 @@ held  ──▶  delivered   (approved & released)
   released" messages are this terminal receipt.)
 - `orig_msg_id` correlates the receipt to the held message. The sender keeps a small
   outstanding-sends table to match them.
+- Also `refused` (sent as `expired` with `status_detail: "refused"`) and `dropped`
+  (with `drop_reason`, e.g. a full queue).
+- The receiver sends receipts to the message's `from` address only if that
+  address is in its own socket directory **and** the process listening there is the
+  PID that connected to deliver the message (`SO_PEERCRED`). A third-party peer must
+  therefore send from the same process that owns its inbox socket.
 
 **Receipts land at the transport/harness layer, not directly in the model's
 context.** _(inferred)_ The messaging subsystem correlates the receipt and then
@@ -299,20 +338,24 @@ same-user peers — not cryptography.
 | Child token env | `CLAUDE_CODE_MESSAGING_TOKEN` |
 | Daemon lock | `~/.claude/daemon.lock` |
 | Daemon control sock | `/tmp/cc-daemon-<uid>/<id>/control.sock` |
-| Message id | `cc-msg-` + 32 hex |
+| Message id | v4 UUID |
 | Protocol versions | `peerProtocol: 1`, `msgV: 1` |
 | Reply address | `uds:` + percent-encoded socket path |
-| Receipt statuses | `held`, `delivered`, `denied`, `expired` |
+| Receipt statuses | `held`, `delivered`, `denied`, `expired`, `refused`, `dropped` |
+| `procStart` | Linux: `/proc/<pid>/stat` field 22; macOS: `ps -o lstart=` (C, UTC) |
+| `from-mode` values | `bypass`, `prompting` |
+| Supported listing | `claude agents --json` (pid, cwd, kind, sessionId, name, status) |
 | Auth classes | `peer` (peerToken), `child` (childToken) |
 
 ## 10. Minimal example
 
-Sending an unauthenticated message to a listening peer (macOS, where auth is
-optional) is just:
+Sending an unauthenticated message to a listening peer (macOS/Linux, where auth is
+optional) is just the following. With no wrapper and no `from-mode`, a receiver in
+bypass-permissions mode holds it for its user's approval (§6):
 
 ```sh
 printf '%s\n' \
-  '{"type":"user","message":{"role":"user","content":"hello"},"from":"uds:/tmp/cc-socks/1234.sock","msgV":1,"msg_id":"cc-msg-'"$(openssl rand -hex 16)"'"}' \
+  '{"type":"user","message":{"role":"user","content":"hello"},"from":"uds:/tmp/cc-socks/1234.sock","msgV":1,"msg_id":"'"$(uuidgen)"'"}' \
   | socat - UNIX-CONNECT:/tmp/cc-socks/<target-pid>.sock
 ```
 
